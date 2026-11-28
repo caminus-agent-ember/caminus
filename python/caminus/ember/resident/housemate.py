@@ -96,7 +96,6 @@ def wait(rt, gid, until, target='', timeout=300):
         # store.goal() (which loads the whole row and its messages on every poll), and every way that read can fail
         # ends the wait with a reply instead of raising out of the goal loop: the store closing under the wait, or
         # the goal's row going away.
-        limit = timeout
         try:
             row = rt.store.db.execute('SELECT deadline FROM goals WHERE id=?', (gid,)).fetchone()
         except Exception as e:
@@ -109,14 +108,10 @@ def wait(rt, gid, until, target='', timeout=300):
             return dict(happened='the goal is no longer in the store', waited_s=round(time.monotonic() - start, 1),
                         note='nothing left to wait for; check the goal before waiting again')
         deadline = row['deadline'] or None
-        if deadline is not None:
-            left = deadline - time.time()
-            if left < 1:
-                return dict(happened="the goal's time budget is used up",
-                            waited_s=round(time.monotonic() - start, 1),
-                            note='the goal pauses at its next step; do not wait again')
-            # round down: the clip may not run past the deadline (`int(left) + 1` did)
-            limit = min(timeout, int(left))
+        if deadline is not None and deadline - time.time() < 1:
+            return dict(happened="the goal's time budget is used up",
+                        waited_s=round(time.monotonic() - start, 1),
+                        note='the goal pauses at its next step; do not wait again')
         if hasattr(rt, 'poll_requests'):
             rt.poll_requests(gid)             # an answer to a pending request is a message: it wakes this wait
         if check and (why := check()):
@@ -136,15 +131,17 @@ def wait(rt, gid, until, target='', timeout=300):
             return dict(happened='your human paused or interrupted this goal', waited_s=round(time.monotonic() - start, 1))
         if _queued(rt, gid) > queued:
             return dict(happened='new work was queued', waited_s=round(time.monotonic() - start, 1))
-        if time.monotonic() - start >= limit:
-            # A wait clipped by the budget ends at the budget, not on a bare timeout: say so, so the goal pauses
-            # instead of waiting again (#382 review, rev-glm P2).
-            if limit < timeout:
-                return dict(happened="the goal's time budget is used up",
-                            waited_s=round(time.monotonic() - start, 1),
-                            note='the goal pauses at its next step; do not wait again')
-            return dict(happened='timeout', waited_s=round(time.monotonic() - start, 1),
+        elapsed = time.monotonic() - start
+        if elapsed >= timeout:
+            return dict(happened='timeout', waited_s=round(elapsed, 1),
                         note='nothing happened in time; check why before waiting again')
+        if deadline is not None and time.time() >= deadline:
+            # A wait clipped by the budget ends at the budget, not on a bare timeout: say so, so the goal pauses
+            # instead of waiting again (#382 review, rev-glm P2). The deadline is compared in its own clock, not
+            # against a `limit` recomputed from the time left: that compared a shrinking clip to the elapsed time
+            # since the start and fired at half the remaining budget (#382 review, P1).
+            return dict(happened="the goal's time budget is used up", waited_s=round(elapsed, 1),
+                        note='the goal pauses at its next step; do not wait again')
         time.sleep(POLL)
 
 

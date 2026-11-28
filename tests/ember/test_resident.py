@@ -3224,6 +3224,140 @@ for line in sys.stdin:
             while isinstance(rt.store.db,Wrap): rt.store.db=rt.store.db.db
             rt.mail.close();rt.store.close()
 
+    def test_a_wait_spends_its_whole_time_budget_not_half_of_it(self):
+        # `limit` was recomputed each pass as the time left, then compared with the time elapsed: elapsed reaches
+        # left when half the budget is gone, so a goal with 8 s left said its budget was used up after 4 s with 4 s
+        # still to spend (#382 review, P1). What ends the wait is now the deadline itself.
+        from caminus.ember.resident import housemate
+        housemate.POLL=0.05
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Wait.',max_seconds=8)
+            t0=time.monotonic()
+            r=housemate.wait(rt,gid,'message',timeout=600)
+            spent=time.monotonic()-t0
+            # it may stop up to 1 s early on purpose (a goal at its last second should pause, not start another
+            # poll), so the bound is just under 8 s; the bug it names stopped at 4 s
+            self.assertGreaterEqual(spent,6.9,'the goal waits out its whole budget')
+            self.assertLess(spent,12,'and stops when the deadline passes, not when the wait runs out')
+            self.assertIn('time budget is used up',r['happened'])
+        finally:housemate.POLL=1.0;rt.mail.close();rt.store.close()
+
+    def test_a_clustered_xxd_letter_cannot_smuggle_an_output_file(self):
+        # `xxd -ps in out` was a read: `s` takes a value, so `-ps` swallowed `in` and one operand was left, which
+        # xxd reads as its output file (#382 review, P1). A value letter takes the next word only when it is that
+        # letter alone - xxd's own `-s 16` - and never inside a cluster, where it means a flag.
+        from caminus.ember.resident.runtime import read_only_command as ro
+        for cmd in ('xxd -ps in out','xxd -p in out','xxd -a in out','xxd -ps 4 f','xxd -rp dump bin',
+                    'xxd a b','xxd -c 8 in out'):
+            self.assertFalse(ro(cmd),cmd)
+        for cmd in ('xxd f','xxd -p f','xxd -s 16 f','xxd -s4 f','xxd -ps4 f','xxd -l 64 f','xxd -p -s 4 f'):
+            self.assertTrue(ro(cmd),cmd)
+
+    def test_grep_and_rg_context_flags_are_still_reads(self):
+        # `A` was a bare flag for grep and, for rg, in both the bare-flag and the value letters, the bare one
+        # winning: `grep -A3` and `rg -A3` read as changes once the allow-lists took over (#382 review, P2). A/B/C
+        # (and rg's M/T) take a value, so a cluster that ends in one is a read.
+        from caminus.ember.resident.runtime import read_only_command as ro
+        for cmd in ('grep -A3 x f','grep -A 3 x f','grep -B1 x f','grep -C2 x f','grep -a x f',
+                    'rg -A3 x f','rg -B3 x f','rg -C3 x f','rg -A 3 x f','rg -M80 x f','rg -Tpy x f'):
+            self.assertTrue(ro(cmd),cmd)
+        # and the flags that write stay refused
+        for cmd in ('grep -o x f > out','sort --out=/x/f in','xxd -ps in out'):
+            self.assertFalse(ro(cmd),cmd)
+
+    def test_a_queued_pause_of_the_parent_stops_the_child(self):
+        # a pause is queued, not written, and `_apply_pauses` skips every goal but its target: the parent stayed
+        # `working` and `parent_gone` read only the state, so a paused parent's child ran on to its own caps
+        # (#382 review, P1). The stop check reads the pending request too.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',.5)
+            rt.store.request(parent,'pause')
+            self.assertNotIn(delegate._state(rt,parent),('cancelled','paused','error'),
+                             'the pause is only queued: nothing is written to the parent yet')
+            seen={}
+            def run(target=None,stop=None,**kw):
+                seen['stop']=stop() if stop else None
+                rt.store.update(target,state='paused',error='its parent was paused while it ran')
+            with unittest.mock.patch.object(rt,'run',side_effect=run):
+                report=delegate.run_child(rt,parent,dict(child=child,role='worker',cap_usd=.5))
+            self.assertTrue(seen['stop'],'a queued pause on the parent ends the child')
+            self.assertEqual(report['outcome'],'incomplete')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_new_childs_cap_is_what_is_left_of_the_total(self):
+        # `delegate_total_usd` refused a child only once the total was already spent: with $1.99 of $2.00 used a new
+        # $0.50 child could reach about twice the budget (#382 review, P1). The cap is what is left of the total.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            rt.config['delegate_total_usd']=2.0
+            parent=rt.store.enqueue('p')
+            used=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(used,parent,'','','worker',.5)
+            rt.store.delegate_spend(used,1.99,0.0)
+            out=delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
+            self.assertAlmostEqual(out['cap_usd'],.01,places=6,
+                                   msg='the cap is the dollar left, not the asked $0.50')
+            self.assertIn('cap lowered',out['note'])
+            self.assertAlmostEqual(rt.store.delegate(out['child'])['cap_usd'],.01,places=6,
+                                   msg='the row shows the same cap the child runs under')
+            started=[e for e in rt.store.events() if e['kind']=='delegate_started'][-1]
+            self.assertAlmostEqual(started['data']['spent_before'],1.99,places=6)
+            self.assertAlmostEqual(started['data']['total_usd'],2.0,places=6)
+            rt.store.delegate_spend(out['child'],.01,0.0)   # the total is now spent
+            with self.assertRaises(ValueError) as caught:
+                delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
+            self.assertIn('nothing is left',str(caught.exception))
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_sweep_close_writes_the_corrected_spend_into_the_columns(self):
+        # the sweep's crash-window correction reached only the report JSON, while `total()` and `workers()` read the
+        # delegates columns: money recovered from spend.json never counted toward the parent's total or the panel
+        # (#382 review, P2).
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',.5)
+            rt.store.delegate_spend(child,.10,0.0)
+            (self.home/'spend.json').write_text(json.dumps(dict(goals={child:.25,},goal_allowance={child:.40})))
+            rt.store.db.execute("UPDATE goals SET state='completed' WHERE id=?",(child,))
+            delegate.sweep(rt)
+            row=rt.store.delegate(child)
+            self.assertAlmostEqual(row['spend_usd'],.25,places=6,
+                                   msg='the column carries the corrected money')
+            self.assertAlmostEqual(row['allowance_usd'],.40,places=6,msg='and the corrected allowance')
+            self.assertAlmostEqual(delegate.total(rt,parent),.65,places=6,
+                                   msg='so the parent total counts the corrected spend plus its allowance')
+            shown=[w for w in rt.store.workers() if w['child']==child][0]
+            self.assertAlmostEqual(shown['spend_usd'],.25,places=6,
+                                   msg='and the panel row shows it')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_the_delegation_section_shows_wherever_the_tool_is_offered(self):
+        # `tools()` asks `switched_on` (the key is not false) while the prompt asked for a truthy key: `delegate: {}`
+        # or `null` offered a tool whose section was hidden (#382 review, P2). One predicate answers both.
+        rt=Runtime(self.home)
+        try:
+            for config in ({},None):
+                rt.config['delegate']=config
+                rt._tools=None
+                self.assertIn('delegate',[t['function']['name'] for t in rt.tools],'the tool is offered: %r'%(config,))
+                self.assertIn('## Delegation',rt.system()['content'],'and its section shows: %r'%(config,))
+            rt.config['delegate']=False
+            rt._tools=None
+            self.assertNotIn('delegate',[t['function']['name'] for t in rt.tools])
+            self.assertNotIn('## Delegation',rt.system()['content'],'the off switch hides both')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_parents_delegate_spend_is_bounded_in_total(self):
         # `delegate_max_children` counts rows with outcome='' and `run_child` closes its row before returning, so a
         # serial parent never saw a running child and could delegate all day, each child under its own cap. The

@@ -354,9 +354,18 @@ def start(rt, parent, args, prepared=None):
     budget = _money(rt, 'delegate_total_usd')
     spent = total(rt, parent)
     if spent >= budget:
-        raise ValueError('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: another '
-                         'child could spend past what this goal may delegate in total. Raise delegate_total_usd, '
-                         'or do the rest yourself' % (spent, budget))
+        raise ValueError('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: nothing is '
+                         'left to give another child. Raise delegate_total_usd, or do the rest yourself'
+                         % (spent, budget))
+    # the total caps the sum, so the child's cap is also what is left of it: with $1.99 of $2.00 spent a new $0.50
+    # child could reach about twice the budget (#382 review, P1)
+    asked = p['cap_usd']
+    cap = min(asked, round(budget - spent, 6))
+    if cap <= 0:
+        raise ValueError('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: nothing is '
+                         'left to give another child. Raise delegate_total_usd, or do the rest yourself'
+                         % (spent, budget))
+    p['cap_usd'] = cap
     child = rt.store._enqueue(CHILD_PROMPT.format(parent=parent[:8], task=p['task'], done=p['done']),
                               max_steps=p['max_steps'], max_seconds=p['max_seconds'], kind='delegate')
     who = p['who']
@@ -365,10 +374,13 @@ def start(rt, parent, args, prepared=None):
     rt.delegate_caps[child] = p['cap_usd']
     rt.store.event('delegate_started', dict(child=child, model=who.get('model'), provider=who.get('provider'),
                                            role=p['role'], cap_usd=p['cap_usd'], max_steps=p['max_steps'],
-                                           max_seconds=p['max_seconds']), parent)
+                                           max_seconds=p['max_seconds'], spent_before=round(spent, 6),
+                                           total_usd=budget), parent)
     return dict(child=child, model=who.get('model'), provider=who.get('provider'), role=p['role'],
                 cap_usd=p['cap_usd'], max_steps=p['max_steps'], max_seconds=p['max_seconds'], outcome='running',
-                _delegate_run=True, note='the child runs now; this result is replaced by its report')
+                _delegate_run=True,
+                note='the child runs now; this result is replaced by its report'
+                     + (f' (cap lowered to ${cap:.4f} by delegate_total_usd)' if cap < asked else ''))
 
 
 def _state(rt, gid):
@@ -405,10 +417,20 @@ def run_child(rt, parent, job):
     parent_model = getattr(rt, 'model', None)
 
     def parent_gone():
-        """True when the daemon is stopping, or the parent was cancelled, paused or failed while the child ran."""
+        """True when the daemon is stopping, or the parent was cancelled, paused or failed while the child ran.
+
+        A pause is queued, not written: `_apply_pauses` skips every goal but its target, and the child's nested run
+        targets the child, so a paused parent stays `working` for as long as this child runs. Read the request too,
+        or the child runs on to its own caps (up to 600 s and its whole dollar cap) after its parent was paused
+        (#382 review, P1)."""
         if daemon_stop and daemon_stop():
             return True
-        return _state(rt, parent) in ('cancelled', 'paused', 'error')
+        if _state(rt, parent) in ('cancelled', 'paused', 'error'):
+            return True
+        try:
+            return rt.store.pending_request(parent, 'pause') is not None
+        except Exception:
+            return False                   # a store that cannot answer this is not a goal that went away
 
     try:
         rt.run(target=child, stop=parent_gone)
@@ -645,7 +667,7 @@ def _sweep_close(rt, r, outcome, state, summary):
     rt.store.delegate_done(r['child'], outcome, dict(
         child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome, state=state,
         spend_usd=spent, allowance_usd=used,
-        cap_usd=r['cap_usd'] or 0.0, summary=summary))
+        cap_usd=r['cap_usd'] or 0.0, summary=summary), spend_usd=spent, allowance_usd=used)
 
 
 def orphan(rt, gid):

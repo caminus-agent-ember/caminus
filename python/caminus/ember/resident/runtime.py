@@ -73,16 +73,21 @@ class _Allow:
     decompressor, and its option surface is the largest of all. `unzip -l` and `7z l` still list archives.
     """
     __slots__ = ('short', 'short_value', 'short_opt', 'long', 'long_value', 'long_opt', 'max_operands', 'first',
-                 'numbers', 'require', 'dash', 'stop_at_operand')
+                 'numbers', 'require', 'dash', 'stop_at_operand', 'alone_value')
 
     def __init__(self, short='', short_value='', long=(), long_value=(), long_opt=(), max_operands=None,
-                 first=None, numbers=False, require=(), dash=False, short_opt='', stop_at_operand=False):
+                 first=None, numbers=False, require=(), dash=False, short_opt='', stop_at_operand=False,
+                 alone_value=''):
         self.short = frozenset(short)
         self.short_value = frozenset(short_value)
         # a letter whose value may only be attached (-U5, -C2): the next word is never skipped as its value, because
         # the program reads a bare -U / -C as the flag and then treats that word as an option of its own (#382 review:
         # `git diff -C --ext-diff` skipped --ext-diff as -C's value)
         self.short_opt = frozenset(short_opt)
+        # a letter that takes the next word only as a word of its own (-s 16): inside a cluster the rest of the word
+        # is its value and a later word is an operand, which is how xxd reads `-ps in out` (#382 review: read as
+        # `-p -s in`, one operand, so the fence called `out` an operand and let a real write through)
+        self.alone_value = frozenset(alone_value)
         self.long = frozenset(long)
         self.long_value = frozenset(long_value)
         self.long_opt = frozenset(long_opt)     # bare or =VALUE (--porcelain, --color, --date)
@@ -113,7 +118,7 @@ ALLOWED = {
                    numbers=True),
     'tail': _Allow('qvz', 'cn', ('lines', 'bytes', 'quiet', 'silent', 'verbose', 'zero-terminated', *_HELP),
                    numbers=True),                      # -f / -F / --pid: follow, never needed by a read
-    'grep': _Allow('EFGPiyvwxclLoqsbHhnTZzrRdDIUaA', 'efmBCD', (
+    'grep': _Allow('EFGPiyvwxclLoqsbHhnTZzrRdDIUa', 'efmABCD', (
         'basic-regexp', 'extended-regexp', 'fixed-strings', 'perl-regexp', 'regexp', 'file', 'ignore-case',
         'no-ignore-case', 'invert-match', 'word-regexp', 'line-regexp', 'count', 'files-with-matches',
         'files-without-match', 'only-matching', 'quiet', 'silent', 'no-messages', 'line-number', 'with-filename',
@@ -124,7 +129,9 @@ ALLOWED = {
         'context', 'max-count', *_HELP), ('after-context', 'before-context', 'context', 'label', 'binary-files',
                                           'directories', 'devices', 'include', 'exclude', 'exclude-from',
                                           'exclude-dir', 'group-separator'), ('color', 'colour', 'binary-files')),
-    'rg': _Allow('abcdfhijklmnoqrsuvwxyABCDEFGHIJKLMNOPQRSTUVW', 'eABCMTfgjmtr',
+    # ABCMT take a value (-A3 / -C2 / -M80 / -Tpy), so they are not in the bare-flag letters: a bare-flag match is
+    # tried first, and `rg -A3` was refused as a change while `rg -A 3` was a read (#382 review, P2)
+    'rg': _Allow('abcdfhijklmnoqrsuvwxyDEFGHIJKLNOPQRSUVW', 'eABCMTfgjmtr',
                  ('files', 'files-with-matches', 'files-without-match', 'count', 'count-matches', 'line-number',
                   'column', 'no-line-number', 'no-column', 'ignore-case', 'smart-case', 'case-sensitive',
                   'word-regexp', 'line-regexp', 'invert-match', 'only-matching', 'quiet', 'max-count', 'regexp',
@@ -212,7 +219,9 @@ ALLOWED = {
     'xxd': _Allow('abCdeEhipuv', 'clnosg', (
         'bits', 'cols', 'color', 'decimal', 'include', 'name', 'group', 'offset', 'seek', 'len', 'groupsize',
         'uppercase', 'help', 'version'), ('cols', 'len', 'offset', 'seek', 'groupsize', 'name', 'group'),
-                 ('color',), max_operands=1, stop_at_operand=True),   # -r / -R (rebuild a binary) not listed
+                 ('color',), max_operands=1, stop_at_operand=True, alone_value='clnosg'),
+                 # -r / -R (rebuild a binary) not listed; a value letter takes the next word only as `-s 16`, so
+                 # `xxd -ps in out` counts two operands and is refused (#382 review, P1)
     'od': _Allow('abc dDefhHiIlLoOsSvVxX'.replace(' ', ''), 'AjNStw', (
         'address-radix', 'skip-bytes', 'read-bytes', 'strings', 'format', 'output-duplicates', 'traditional',
         'endian', 'width', 'help', 'version'), ('address-radix', 'skip-bytes', 'read-bytes', 'strings', 'format',
@@ -610,6 +619,14 @@ def _allow_ok(spec, args, prog=''):
             elif ch in spec.short_opt:
                 used.add(ch)
                 break                          # the rest of this word is its value; a bare -C takes none
+            elif ch in spec.alone_value:
+                used.add(ch)
+                # the next word is this letter's value only when the word is that letter alone (`-s 16`). In a
+                # cluster (`-ps 16`) xxd takes the rest of the word as the value and `16` as an operand, so
+                # skipping it here would miscount `xxd -ps in out` as one operand (#382 review, P1)
+                if j == 0 and j + 1 == len(body):
+                    i += 1
+                break
             elif ch in spec.short_value:
                 used.add(ch)
                 i += 0 if j + 1 < len(body) else 1    # the rest of the word, or the next one, is its value
@@ -997,7 +1014,7 @@ class Runtime:
         budget - therefore rides after the history instead (see :meth:`context_message`). A memory write used
         to invalidate the cache at the first token and force a full re-read of the whole transcript."""
         return dict(role='system', content=render_prompt(self.home, sim=sim.enabled(self),
-                                                          delegate=bool(self.config.get('delegate', True))))
+                                                          delegate=delegate.switched_on(self)))
 
     def context_message(self,gid=None):
         """What the model knows about itself, delivered after the history so the cached prefix survives.
@@ -2855,8 +2872,8 @@ class Runtime:
                     return self._watchdog(gid, 'token budget %d over %d' % (used, self.token_budget),
                                           dict(tokens=used, budget=self.token_budget))
             # the brain for this turn: the primary while it answers, the fallback while it is down (brain.py);
-            # a delegate child (#342) runs on the brain its parent gave it
-            model = self.delegate_models.get(gid) or self.brains.choose(gid)
+            # a delegate child (#342) gets the brain its parent gave it - or is paused as orphaned - inside choose()
+            model = self.brains.choose(gid)
             if model is None:
                 return True                  # a free-time stretch no brain may serve: brains.choose ended it
             self.model = model

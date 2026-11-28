@@ -328,11 +328,22 @@ class Store:
         self.db.execute('UPDATE delegates SET spend_usd=round(spend_usd+?,8), allowance_usd=round(allowance_usd+?,8) '
                         'WHERE child=?', (float(usd or 0.0), float(allowance or 0.0), child))
 
-    def delegate_done(self, child, outcome, report=None):
-        """Close a child's row with its outcome (completed / capped / failed / incomplete / orphaned) and its report."""
-        self.db.execute('UPDATE delegates SET outcome=?, report=?, ended=? WHERE child=?',
-                        (outcome, json.dumps(report, ensure_ascii=False) if report is not None else None,
-                         time.time(), child))
+    def delegate_done(self, child, outcome, report=None, spend_usd=None, allowance_usd=None):
+        """Close a child's row with its outcome (completed / capped / failed / incomplete / orphaned) and its report.
+
+        spend_usd / allowance_usd are the run's real totals when the closer knows them better than the ledger
+        (the sweep's crash-window correction). The columns are what `total()` and `workers()` read, so a correction
+        left only in the report would never count toward the parent's cap or the panel (#382 review)."""
+        sets, args = ['outcome=?', 'report=?', 'ended=?'], [outcome,
+                                                           json.dumps(report, ensure_ascii=False) if report is not None else None,
+                                                           time.time()]
+        if spend_usd is not None:
+            sets.append('spend_usd=?')
+            args.append(round(float(spend_usd), 6))
+        if allowance_usd is not None:
+            sets.append('allowance_usd=?')
+            args.append(round(float(allowance_usd), 6))
+        self.db.execute('UPDATE delegates SET %s WHERE child=?' % ', '.join(sets), (*args, child))
 
     def workers(self):
         """What a UI shows of delegation: the running children and the newest finished ones, with the spend the cap

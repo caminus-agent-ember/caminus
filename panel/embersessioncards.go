@@ -307,6 +307,25 @@ func intersperse(xs []string, sep string) []string {
 	return out
 }
 
+// cardHeightOf is the lines a card takes: the frame, the five rows, and the workers row when it has one (#342).
+func cardHeightOf(c sessionCard) int {
+	if workersRow(c.workers) != "" {
+		return 8
+	}
+	return 7
+}
+
+// cardRowHeight is how tall card row r is: its tallest card, since a row's cards line up at the top.
+func cardRowHeight(cards []sessionCard, r, cols, count int) int {
+	h := 7 // (the new-session card is this tall and is never in cards)
+	for j := r * cols; j < min((r+1)*cols, count); j++ {
+		if j < len(cards) {
+			h = max(h, cardHeightOf(cards[j]))
+		}
+	}
+	return h
+}
+
 // cardRows is the first card row shown and how many fit: the rows around the selection, as many as the height holds.
 func (m emberModel) cardRows() (first, rows int) {
 	cols := cardCols(max(18, m.width-2))
@@ -315,25 +334,49 @@ func (m emberModel) cardRows() (first, rows int) {
 	if m.chat.pickerRestore { // the closed sessions' lines take the hint's place, five more at most
 		extra = 5
 	}
-	rows = max(1, min(total, (m.height-8-extra)/7))
+	space := m.height - 8 - extra
+	cards := m.switcherCards()
+	rows = max(1, min(total, space/7)) // (seven first: the shortest card, then the real heights cut it back)
 	first = max(0, min(m.chat.pickerSel/cols-rows+1, total-rows))
+	for rows > 1 { // a card with a workers row takes a line more, so the rows kept must really fit
+		used := 0
+		for r := first; r < first+rows; r++ {
+			used += cardRowHeight(cards, r, cols, m.cardCount())
+		}
+		if used <= space {
+			break
+		}
+		rows--
+		first = max(0, min(m.chat.pickerSel/cols-rows+1, total-rows))
+	}
 	return first, rows
 }
 
 // cardAt is the card under a click at (x, y) on the screen, or -1: the switcher sits directly above the status line.
 func (m emberModel) cardAt(x, y int) int {
 	top := m.height - lipgloss.Height(m.chatFoot(max(20, m.width))) - lipgloss.Height(m.pickerBox())
-	row, cardH := y-top-1, 7
-	if row < 0 || x < 0 {
+	line := y - top - 1 // (line 0 of the box is the heading)
+	if line < 0 || x < 0 {
 		return -1
 	}
 	cols, cw := cardCols(max(18, m.width-2)), cardWidth(max(18, m.width-2))
 	first, rows := m.cardRows()
-	r, c := row/cardH, x/(cw+1)
-	if c >= cols || r >= rows {
+	cards := m.switcherCards()
+	r := first
+	for ; r < first+rows; r++ { // rows differ in height now that a card can carry a workers row
+		h := cardRowHeight(cards, r, cols, m.cardCount())
+		if line < h {
+			break
+		}
+		line -= h
+	}
+	if r >= first+rows {
 		return -1
 	}
-	r += first
+	c := x / (cw + 1)
+	if c >= cols {
+		return -1
+	}
 	if i := r*cols + c; i < m.cardCount() {
 		return i
 	}
