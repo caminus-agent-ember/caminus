@@ -354,11 +354,16 @@ class Store:
         finished children of a long-lived session crowded every running one out of the window: the panel said "no
         children running" while one ran (#382 review, rev-glm P2). Both spellings of open count, and the finished
         side stays bounded at 20."""
+        # Two queries rather than one `open OR child IN (newest finished)`: the OR is not an index term, so a
+        # long-lived store scanned every finished row to answer the running side, and the subquery could name a
+        # child the outer scan had already matched (#382 review). Each side is now its own plan, the finished side
+        # is still the newest 20, and `child` is the primary key so the two cannot overlap.
+        columns = ('child,parent,model,provider,role,cap_usd,spend_usd,allowance_usd,outcome,started,ended')
         rows = [dict(r) for r in self.db.execute(
-            'SELECT child,parent,model,provider,role,cap_usd,spend_usd,allowance_usd,outcome,started,ended '
-            'FROM delegates WHERE ifnull(outcome,\'\')=\'\' OR child IN '
-            '(SELECT child FROM delegates WHERE ifnull(outcome,\'\')<>\'\' ORDER BY started DESC LIMIT 20) '
-            'ORDER BY ifnull(outcome,\'\')=\'\' DESC, started DESC')]
+            f'SELECT {columns} FROM delegates WHERE ifnull(outcome,\'\')=\'\' ORDER BY started DESC')]
+        rows += [dict(r) for r in self.db.execute(
+            f'SELECT {columns} FROM delegates WHERE ifnull(outcome,\'\')<>\'\' '
+            'ORDER BY started DESC LIMIT 20')]
         for r in rows:
             r['spend_usd'], r['allowance_usd'] = round(r['spend_usd'], 6), round(r['allowance_usd'], 6)
             r['running'] = not r['outcome']
