@@ -3296,6 +3296,32 @@ for line in sys.stdin:
                           'an English goal around a path is still a Latin corpus')
         # a spaceless script inside an identifier-shaped token is still the owner's word
         self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2,0))
+        # #390 review P2 (r27): the cost the docstring names, pinned so it is a decision and not a surprise. A
+        # hyphenated English word is shaped exactly like `ember-next` -- lowercase words joined by hyphens -- so
+        # no rule can discount the second and keep the first; `_identifier` sees the same token either way. The
+        # Latin in `well-known` therefore leaves the census, and what it can move is the answered direction: the
+        # spaces around it make the token's own script the only one counted, never a third script.
+        self.assertTrue(language._identifier('ember-next') and language._identifier('well-known'),
+                        'a branch name and a hyphenated word are one shape: no rule separates them')
+        self.assertEqual(language._written('\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898'),
+                         ({'Han':7},7,0), 'the hyphenated word leaves the census with the identifier it is shaped like')
+        self.assertEqual(language._written('\u4fee\u590d\u8fd9\u4e2a well known \u7684\u95ee\u9898'),
+                         ({'Han':7,'Latin':9},16,0), 'the space puts it back: the cost is the hyphen alone')
+        # and the effect is one-directional: the discount only ever removes LATIN units, so it cannot lower the
+        # share of a non-Latin script or name one that is not already the largest. It can therefore only name
+        # the owner's language where spelling the word out would derive nothing -- never a different language.
+        zh='\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898\u7136\u540e\u63a8\u9001\u5206\u652f'
+        self.assertEqual(language.derive([zh])['name'],'Chinese',
+                         'the hyphenated word leaves, Han is all of the census')
+        self.assertIsNone(language.derive([zh.replace(' well-known ',' well known ')]),
+                          'spelled out, Han is 13 of 22 and no script reaches DERIVE_SHARE: the default stands')
+        # a third script is never produced by the discount: it only ever removes LATIN units, so every other
+        # script's count is the same with the hyphen and without it, and only Latin's share can fall
+        zh='\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898\u7136\u540e\u63a8\u9001\u5206\u652f'
+        hyphen=language._written(zh)[0]; spaced=language._written(zh.replace(' well-known ',' well known '))[0]
+        self.assertEqual((hyphen['Han'], spaced['Han']), (13, 13),
+                         'the Han census is identical: the discount takes Latin units and nothing else')
+        self.assertEqual((hyphen.get('Latin', 0), spaced.get('Latin', 0)), (0, 9))
 
     def test_a_language_named_by_its_word_or_its_iso_code_censuses_its_script(self):
         # #390 review P2-1: `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,
