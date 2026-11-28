@@ -70,7 +70,7 @@ class _Allow:
     pass, and every other word - an unlisted flag, an abbreviated long name, a short cluster with an unlisted
     letter - counts as a change. A flag's value is not inspected: it is the next word, exactly as getopt(3)
     hands it to the program. `tar` is gone: listing needs -z / -j / -J / -Z, each of which makes tar run a
-    decompressor, and its option surface is the largest of all. `unzip -l` and `7z l` still list archives.
+    decompressor, and its option surface is the largest of all. `unzip -l`, `7z l` and `jq` still read.
     """
     __slots__ = ('short', 'short_value', 'short_opt', 'long', 'long_value', 'long_opt', 'max_operands', 'first',
                  'numbers', 'require', 'dash', 'stop_at_operand', 'alone_value')
@@ -291,6 +291,13 @@ ALLOWED = {
     'fold': _Allow('bs', 'w', ('bytes', 'characters', 'spaces', 'width', *_HELP), ('width',)),
     # archive listing only: any other subcommand extracts or writes (tar is gone: see _Allow)
     'unzip': _Allow('lvtqZ1', '', ('help',), require=('l', 'v', 'Z', 't')),
+    # jq writes only to its stdout (no output-file option, and `>` is CHANGING); --indent / -L / -f / --arg* take
+    # values, --rawfile and --slurpfile read a file into a variable. `jq . f` was refused as a change (#382 review)
+    'jq': _Allow('nRscrjaSCMeVh', 'Lf', (
+        'null-input', 'raw-input', 'slurp', 'compact-output', 'raw-output', 'raw-output0', 'join-output',
+        'ascii-output', 'sort-keys', 'color-output', 'monochrome-output', 'tab', 'unbuffered', 'stream',
+        'stream-errors', 'seq', 'args', 'jsonargs', 'exit-status', 'version', 'help', 'build-configuration'),
+                 ('indent', 'library-path', 'from-file', 'arg', 'argjson', 'slurpfile', 'rawfile')),
     '7z': _Allow('', '', (), first=('l',)),
     # the GPUs are read with a known query flag only: a reset, a clock / fan / power set or a bad-page retirement
     # is a change, and a GPU reset can take the owner's monitors or their model down.
@@ -441,6 +448,25 @@ AWK_PRINT = re.compile(rf'\s*(?:/(?:[^/\\\n]|\\.)*/|(?:NR|NF)\s*(?:==|!=|<=?)\s*
                        rf'(?:\{{\s*print(?:\s+{_AWK_FIELDS})?\s*;?\s*\}})?\s*')
 
 
+def _literal_brace(part, i):
+    """Whether the brace group at part[i] is one the shell hands over as written.
+
+    Bash expands `{a,b}` and `{1..3}` and nothing else, so `{print}` reaches awk as `{print}`: refusing every `{`
+    refused `awk {print} f`, a read (#382 review, P2). A group holding a comma or a `..`, and a `{` with no
+    closing brace, is expandable or unreadable here and stays refused."""
+    depth, j = 0, i
+    while j < len(part):
+        if part[j] == '{':
+            depth += 1
+        elif part[j] == '}':
+            depth -= 1
+            if depth == 0:
+                group = part[i:j + 1]
+                return ',' not in group and '..' not in group
+        j += 1
+    return False
+
+
 def _plain_words(part, variables=True):
     """The words of one command as the shell will pass them, or None if the shell could change them. Every check runs on
     these words: a glob, brace or extglob (`(`) outside quotes can expand to a file named like a flag (with a file named
@@ -454,7 +480,14 @@ def _plain_words(part, variables=True):
         c = part[i]
         if quote == "'":
             quote = '' if c == "'" else quote
-        elif c == '`' or (not quote and c in '$\\*?[{('):
+        elif not quote and c == '{':
+            end = i + 1 if _literal_brace(part, i) else 0
+            if not end:
+                return None
+            while end < len(part) and part[end] != '}':
+                end += 1
+            i = end                       # (the group reaches shlex as one word: `awk {print} f`)
+        elif c == '`' or (not quote and c in '$\\*?[('):
             return None
         elif c == '\\':
             i += 1                        # (inside double quotes: the next character is literal, a \" included)

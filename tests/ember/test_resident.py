@@ -3115,6 +3115,25 @@ for line in sys.stdin:
                     'git log --oneline --relative-date -5', 'grep @x f', 'ls @x', 'git blame -L 1,5 f'):
             self.assertTrue(ro(cmd),cmd)
 
+    def test_jq_and_a_literal_brace_group_are_reads_and_tar_stays_out(self):
+        # the fifth round's probe found six read-only forms refused (#382 review, P2). Three are reads and are now
+        # reads: `jq . f` and `jq -r . f` (jq writes only to stdout - it has no output-file option, and `>` is
+        # CHANGING), and `awk {print} f` (bash expands `{a,b}` and `{1..3}` and nothing else, so `{print}` reaches
+        # awk as written). The other three stay refused, and the test states why so a later round does not
+        # re-derive it: `tar` was dropped on purpose (listing needs -z/-j/-J/-Z, each runs a decompressor, and its
+        # option surface is the largest of all); `env` runs the program it names; `awk -f` runs a script this
+        # classifier cannot read, which may call system().
+        from caminus.ember.resident.runtime import read_only_command as ro
+        for cmd in ('jq . f', 'jq -r . f', 'jq -c . f | head', 'jq --indent 2 . f', 'jq .',
+                    'awk {print} f', "awk '{print}' f", "awk 'NR==2' f"):
+            self.assertTrue(ro(cmd),cmd)
+        for cmd in ('tar -tf f.tar', 'env ls', 'env rm -rf d', 'awk -f prog.awk f',
+                    # a group the shell would expand is a word list, not one word, and stays refused
+                    'awk {a,b} f', 'awk {1..3} f', 'echo {a,b}', 'awk {print f',
+                    # and nothing above widened the write side: jq has no output file, a brace group hides no flag
+                    'jq . f > o', 'tar -xf f.tar', 'tar -tf f.tar --to-command=sh'):
+            self.assertFalse(ro(cmd),cmd)
+
     def test_cancelling_the_parent_stops_the_child(self):
         # _stop is the daemon's stop, so a cancelled parent's child ran on (#382 review): the child's stop watches
         # the parent, and a child stopped that way reports incomplete rather than running on its own brain later.
