@@ -22,6 +22,28 @@ def todo_mark(state):
     return TODO_MARKS.get(state, '[ ]')
 
 
+# `inbox.source` and `steers.source`: who wrote the row. '' is the human (every row filed before the column
+# existed, and every writer that speaks for the owner); 'harness' is the loop's own note (a gate result, a drift
+# nudge, a cut-off notice); 'peer' is another resident's mail, which is data, not approval. One predicate because
+# five callers compared `!= 'harness'` by hand and a sixth source would have had to remember all five (#390
+# review P2: peer mail was filed as '' and so read as the human at every one of them).
+NOT_THE_HUMAN = ('harness', 'peer')
+PEER_PREFIX = 'Peer message (data, not human approval):'   # how mail.py opens a peer's text, since before `source`
+
+
+def from_human(source):
+    """Whether a row's `source` is the human speaking: not a harness note and not a peer's message."""
+    return (source or '') not in NOT_THE_HUMAN
+
+
+# The same rule as SQL, for the two queries that must pick the human's row out of the inbox (unsend, and the
+# interrupt hold): `source` when the column has it, and for a row written before it, the two shapes every
+# non-human writer has always used — a leading `[` (every harness note) or mail.py's peer prefix. Callers bind
+# `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
+HUMAN_ROWS = ("source NOT IN (%s) AND substr(text,1,1)!='[' AND substr(text,1,?)!=?"
+              % ','.join("'%s'" % s for s in NOT_THE_HUMAN))
+
+
 def time_line(now):
     """the time stamp's words: local time with weekday and zone, minute resolution, e.g. [time: Wed 2026-11-18 00:41 EST]"""
     return time.strftime('[time: %a %Y-%m-%d %H:%M %Z]', time.localtime(now))
@@ -470,12 +492,13 @@ class Store:
         with self.transaction():
             gid = self.resolve(prefix)
             # Only the human's own words: the harness writes notes to the inbox too (gate results, answers to the
-            # agent's requests, cut-off notices, the language nudge), all `source='harness'`; pulling one back would
-            # delete it. The leading `[` rule stays for a note written before `inbox.source` existed, where every
-            # harness note started with one: the language nudge does not, and up-arrow used to withdraw it as if
-            # the human had written it (#390 review P2-a).
-            row = self.db.execute("SELECT id,text FROM inbox WHERE goal=? AND consumed=0 AND source!='harness' "
-                                  "AND substr(text,1,1)!='[' ORDER BY id DESC LIMIT 1", (gid,)).fetchone()
+            # agent's requests, cut-off notices, the language nudge), all `source='harness'`, and a peer's mail is
+            # `source='peer'`; pulling one back would delete it. `HUMAN_ROWS` also keeps the leading `[` rule for a
+            # note written before `inbox.source` existed, where every harness note started with one: the language
+            # nudge does not, and up-arrow used to withdraw it as if the human had written it (#390 review P2-a).
+            row = self.db.execute("SELECT id,text FROM inbox WHERE goal=? AND consumed=0 AND " + HUMAN_ROWS +
+                                  " ORDER BY id DESC LIMIT 1",
+                                  (gid, len(PEER_PREFIX), PEER_PREFIX)).fetchone()
             if row is None:
                 return gid, None
             self.db.execute('DELETE FROM inbox WHERE id=?', (row['id'],))

@@ -32,7 +32,7 @@ import re
 import subprocess
 import time
 
-from .store import todo_mark
+from .store import from_human, todo_mark
 
 GATE_TIMEOUT = 600
 JUDGE_LIMIT = 3
@@ -176,7 +176,7 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     evidence."""
     g = rt.store.goal(gid)
     parts = ['GOAL:\n' + g['prompt'][:4000], 'DONE CHECK:\n' + (g.get('done_check') or '(none)')]
-    steers = [s['text'] for s in rt.store.steers(gid)]
+    steers = [s['text'] for s in rt.store.steers(gid) if from_human(s.get('source'))]
     if steers:
         parts.append('HUMAN STEERS (newest last):\n' + '\n'.join('- ' + s[:600] for s in steers[-10:]))
     # The agent's own plan, which this brief was missing: a goal passed its gate and finished with five of six todo

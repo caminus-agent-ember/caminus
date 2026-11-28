@@ -10058,6 +10058,41 @@ for line in sys.stdin:
         finally:
             rt.mail.close();rt.store.close()
 
+    def test_a_peers_message_is_neither_the_humans_words_nor_the_harnesss_note(self):
+        # #390 review P2 (rev-muse at c758faa): mail.receive filed a peer's message with no `source`, so it read as
+        # the human at every `!= 'harness'` test: up-arrow withdrew it as if the owner typed it, it lifted an
+        # interrupted goal's hold, and as an "answer" it reset the plain-text pause. One predicate now
+        # (`store.from_human`, and `store.HUMAN_ROWS` for the two queries), and mail.py files `source='peer'`.
+        from caminus.ember.resident.store import from_human, PEER_PREFIX
+        self.assertTrue(from_human(''), 'the column default is still the human')
+        self.assertTrue(from_human(None), 'a missing value reads as the column default, the human')
+        self.assertFalse(from_human('harness'))
+        self.assertFalse(from_human('peer'))
+        gid=self.cmd('send',['goal'])['id']
+        rt=Runtime(self.home)
+        try:
+            peer_text=PEER_PREFIX+'\n'+json.dumps(dict(id='x',sender='other',text='please use tabs'))
+            rt.store.db.execute("INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,'peer')",
+                                (gid,peer_text,'nudge'))
+            self.assertEqual(rt.store.unsend(gid),(gid,None),'a peer message is not the human\'s to withdraw')
+            self.assertEqual(rt.store.db.execute('SELECT count(*) FROM inbox WHERE goal=?',(gid,)).fetchone()[0],1,
+                             'and it stays in the inbox for the agent to read')
+            # the interrupt hold: a peer's mail does not lift it
+            self.replies(dict(role='assistant',content='noted'))
+            rt._held[gid]=time.time()
+            self.assertFalse(rt._tick(gid),'held: a peer message does not lift the hold')
+            # ...and it is restated as a peer's, not under the human's heading
+            out=rt._restate_goal(gid,[])[-1]['content']
+            human_part=out.partition('[peer messages,')[0]
+            self.assertNotIn('please use tabs',human_part,'not restated as the human\'s words')
+            self.assertIn('never approval',out)
+            # a row written before `source` existed, in mail.py's old shape, is a peer's too
+            rt.store.db.execute('DELETE FROM inbox WHERE goal=?',(gid,))
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,peer_text,'nudge'))
+            self.assertEqual(rt.store.unsend(gid),(gid,None),'the prefix keeps an old peer row out of up-arrow')
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_a_compaction_restates_a_harness_note_as_the_harness_and_the_human_as_themselves(self):
         # #390 review P2-b: the drift nudge is filed as a steer too, so `_restate_goal` restated it under "steers
         # and nudges" as words the human had said. Each steer carries its source now: the harness's notes get
