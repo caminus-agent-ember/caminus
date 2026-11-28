@@ -3165,6 +3165,36 @@ for line in sys.stdin:
         finally:
             rt.mail.close();rt.store.close()
 
+    def test_a_kanji_heavy_japanese_goal_is_named_japanese_too(self):
+        # #390 P1 fix, my own review at c758faa: `_pooled` named Kana only at `KANA_SHARE` (.15) of the
+        # Han+Kana pool, so a kanji-heavy goal missed it — `国際化対応を実装` is 7 Han and 1 Kana (.125),
+        # `依存関係を整理` is 6 and 1 — derived `Chinese`, and every correct Japanese reply of such a session
+        # was a Kana drift against `('Han',)`: the review's P1 consequence in a narrower shape. Chinese prose
+        # has no kana at all, so any kana in the pool answers it. Measured over 13 real Japanese goals and 15
+        # Chinese ones: no threshold from .15 down to .01 misnamed a single Chinese goal as Japanese, and every
+        # threshold above .01 still missed 8 of the 13 Japanese ones.
+        from caminus.ember.resident import language
+        for jp in ('国際化対応を実装', '依存関係を整理', '日本語対応を追加'):
+            self.assertEqual(language.derive([jp])['name'], 'Japanese', jp)
+        reply = '国際化対応を実装しました。テストは通っています。'
+        self.assertEqual(language.drift(reply, ('Latin',))[0], 'Kana', 'against Latin it is still the drift')
+        self.assertIsNone(language.drift(reply, ('Han', 'Kana')), 'and not a drift against its owner')
+        # Chinese goals are not renamed by it: their prose has no kana
+        for zh in ('修复登录接口的 bug', '更新设计文档', '整理依赖关系', '给 CLI 加一个 --json 选项'):
+            self.assertEqual(language.derive([zh])['name'], 'Chinese', zh)
+        # the cost, pinned: an UNQUOTED kana term inside a Chinese goal names Japanese, because a script
+        # cannot tell a borrowed word from prose; a Japanese session holds a Chinese reply the other way, and
+        # `--to Chinese` is the setting for that owner
+        self.assertEqual(language.derive(['修复 docs 里的テスト'])['name'], 'Japanese',
+                         'an unquoted kana term is the documented cost')
+        # the shape a term actually arrives in, a quotation, stays out of the census (#390 review P2, r23)
+        self.assertEqual(language.derive(['把 docs 里的「テスト」这一节改掉'])['name'], 'Chinese',
+                         'a quoted kana term is a citation, not the owner\'s prose')
+        # the limit that no kana rule can fix: a goal of kanji only is the same letters as Chinese, so it
+        # still names Chinese and `--to Japanese` is the answer for that owner
+        self.assertEqual(language.derive(['認証処理不具合修正'])['name'], 'Chinese',
+                         'kanji only is Chinese by its letters: the documented limit, not a defect')
+
     def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
         # #390 review P1(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
         # `ember-next` without backticks was Han 15 against Latin 33, `derive` returned None, and each correct
@@ -10087,6 +10117,43 @@ for line in sys.stdin:
         self.assertEqual(len(stores),4)
         for cols in stores:
             self.assertTrue({'kind','source'}<=cols,'the columns the migration adds are there')
+
+    def test_a_store_opened_while_another_holds_the_write_lock_waits_for_it(self):
+        # #390 review P2-c, the second half: `BEGIN IMMEDIATE` around the migration serializes the ALTERs, and
+        # `busy_timeout` first lets the CREATEs wait — but `PRAGMA journal_mode=WAL` does NOT run SQLite's busy
+        # handler: a journal-mode change fails at once with `database is locked` while any other connection
+        # holds the file, whatever the timeout is (probed: raises immediately under a held `BEGIN IMMEDIATE`,
+        # and 3 of 480 concurrent opens of an old database still raised it). `Store.__init__` retries that one
+        # pragma against a deadline now; the racy four-opener test above only caught it once in a while.
+        import sqlite3
+        home=self.home/'walwait';home.mkdir()
+        holder=sqlite3.connect(home/'agent.sqlite3', isolation_level=None)
+        # an old database, as `test_an_old_database_migrates_under_the_write_lock` builds one: the migration
+        # the opener then runs needs real columns (`position` is filed from `created`)
+        holder.executescript("""
+          CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,
+            messages TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', steps INTEGER NOT NULL DEFAULT 0, step_limit INTEGER,
+            deadline REAL, created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE TABLE steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL);""")
+        holder.execute('BEGIN IMMEDIATE')          # hold the write lock across the opener's first statements
+        out={}
+        def open_it():
+            try:
+                s=Store(home)
+                try:
+                    out['mode']=s.db.execute('PRAGMA journal_mode').fetchone()[0]
+                finally:
+                    s.close()
+            except Exception as e:out['error']=e
+        t=threading.Thread(target=open_it);t.start()
+        time.sleep(.3)                             # (the opener is inside the retry, not failing at once)
+        self.assertNotIn('error',out,'a held lock makes the opener wait, it does not raise')
+        holder.execute('COMMIT')
+        t.join(30)
+        holder.close()
+        self.assertNotIn('error',out,'the opener completed once the lock was released')
+        self.assertEqual(out.get('mode'),'wal','and the database ends up in WAL')
 
     def test_the_goal_queue_lists_moves_and_removes_queued_goals(self):
         a=self.cmd('send',['first'])['id']

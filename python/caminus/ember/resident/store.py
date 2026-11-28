@@ -61,12 +61,21 @@ class Store:
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.home / 'agent.sqlite3', timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        # busy_timeout first: `connect(timeout=)` covers a statement that waits for a lock, but the WAL pragma is
-        # the first one that needs the database readable and writable, and with four openers of an old file at
-        # once it raised `database is locked` before the timeout was in place (measured: 1 in 160 opens; after
-        # the swap, none in 160).
+        # busy_timeout first, so every later statement that waits for a lock waits instead of failing fast.
         self.db.execute('PRAGMA busy_timeout=10000')
-        self.db.execute('PRAGMA journal_mode=WAL')
+        # The WAL pragma needs its own retry: a journal-mode change does not run SQLite's busy handler, so a
+        # second opener that arrives while the first is switching the file raises `database is locked`
+        # immediately whatever the timeout is (the pragma order alone still failed 3 times in 480 concurrent
+        # opens of an old database, 4 at a time). Retried against a deadline, every opener ends up in WAL.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.db.execute('PRAGMA journal_mode=WAL')
+                break
+            except sqlite3.OperationalError as exc:
+                if 'locked' not in str(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS goals(
             id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,

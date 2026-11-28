@@ -41,7 +41,6 @@ WHOLE_MIN_UNITS = 3    # a reply with none of the owner's units at all is anothe
 DRIFT_EVERY = 3        # assistant turns between two nudges on one goal (the issue's "at most once every N turns")
 OTHER_SHARE = .5       # "most letters of a reply are in another script": a strict majority
 DERIVE_SHARE = .6      # your goals name a language only when one script holds this share of their letters
-KANA_SHARE = .15       # kana at this share of Han+Kana is Japanese, not Chinese (kanji alone, or mostly, is Chinese)
 QUOTE_MIN_UNITS = 3    # a straight-quoted span shorter than this is a term (`"on"`, `"开"`), not a citation
 
 # (first, last, script), sorted by first; Unicode blocks, letters only where a block mixes letters and digits
@@ -399,13 +398,24 @@ def _pooled(per, total):
 
     One function so `_decisive` and the Latin stop in `derive` read the same comparison: the review's P1 was
     two callers comparing scripts at different scales, and a second copy here would let them drift apart again.
+
+    Any kana at all in a Han+Kana pool makes it Kana, not a share of it. The first fix named Kana only at
+    `KANA_SHARE` (.15) of the pool, and a kanji-heavy goal missed it: `国際化対応を実装` is 7 Han and 1 Kana
+    (.125), `認証処理不具合修正` has no kana at all, and both derived `Chinese` — so every correct Japanese
+    reply of that session was a `Kana` drift against `('Han',)`, the P1 consequence in a narrower shape
+    (my own review). Measured over 13 real Japanese goals and 15 Chinese ones, no threshold from .15 down to
+    .01 misnamed a single Chinese goal as Japanese, because Chinese prose has no kana; every threshold above
+    .01 still missed 8 of the 13 Japanese ones. The cost is the other direction and is documented in the test:
+    a Chinese goal that carries an unquoted Japanese term is named Japanese, and `_strip_quoted` keeps a
+    *quoted* term (`把 docs 里的「テスト」这一节改掉`) out of the census, which is the shape a term actually
+    arrives in.
     """
     if total < MIN_UNITS:
         return None
     largest = max(per, key=per.get)
     cjk = per.get('Han', 0) + per.get('Kana', 0)
     if cjk and cjk >= per[largest]:
-        return ('Kana' if per.get('Kana', 0) >= KANA_SHARE * cjk else 'Han'), cjk / total
+        return ('Kana' if per.get('Kana', 0) else 'Han'), cjk / total
     return largest, per[largest] / total
 
 
