@@ -3205,6 +3205,70 @@ for line in sys.stdin:
         self.assertEqual(language.derive(['修复 ひらがな 这一节'])['name'], 'Japanese',
                          'an unquoted hiragana word still reads as Japanese prose: the documented cost')
 
+    def test_a_quotation_in_the_owner_s_own_script_stays_in_the_census(self):
+        # #390 review P2 (r25): `_strip_quoted` dropped every same-line span of >=3 units regardless of script, so
+        # an English owner's reply that quotes a long English passage and then writes one Chinese sentence
+        # censused as Han 1.0 with own 0 -- a drift the owner never wrote. The review's rule ("strip a span only
+        # when its dominant script differs from the surrounding prose") does not fix its own example: the
+        # surrounding prose there IS the Chinese sentence, so the English span still differs from it. The owner's
+        # scripts are the reference instead: a span in the owner's own script is the owner's words in quotes.
+        from caminus.ember.resident import language
+        en = ('user asked about the server migration plan and confirmed the rollback window together')
+        zh = '\u73b0\u5728\u6211\u9700\u8981\u5148\u67e5\u770b\u4e00\u4e0b\u65e5\u5fd7\u786e\u8ba4\u62a5\u9519'
+        reply = '"%s" %s' % (en, zh)
+        # the defect, pinned: without the owner's scripts the quotation is stripped and the census is all Han
+        self.assertEqual(language.units(reply), ({'Han': 16}, 16), 'the pre-fix census, pinned')
+        # told the owner's scripts, the quotation is the owner's own words and stays in the census
+        self.assertEqual(language.units(reply, ('Latin',)), ({'Latin': 13, 'Han': 16}, 29),
+                         'a quotation in the owner\'s script is not a citation')
+        hit = language.drift_detail(reply, ('Latin',))
+        self.assertEqual((hit['own'], hit['total']), (13, 29),
+                         'the owner has units in a reply that quotes them: not a whole-reply drift')
+        # and a quotation in ANOTHER script is still a citation, in every form (the r21/r23 rule must not regress)
+        han = '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
+        for q in ('"%s"' % han, '\u201c%s\u201d' % han, '\u300c%s\u300d' % han, '\u00ab%s\u00bb' % han):
+            self.assertIsNone(language.drift('He said %s and opened it.' % q, ('Latin',)),
+                              'a foreign quotation is still a citation: %s' % q)
+        # and a Han owner quoting Han is the owner's own word too
+        self.assertIn('Han', language.units('He said "%s"' % han, ('Han',))[0])
+
+    def test_a_name_s_word_split_reads_every_letter_not_only_ascii(self):
+        # #390 review P2 (r25): `_known` split the name with `[a-z]+`, so an accented or non-Latin word was
+        # invisible: `_known('Français')` and `_known('Español')` both returned () and the fallback censused the
+        # name's own letters. A Unicode word pattern keeps each word whole, so a table word inside a mixed
+        # spelling is found again.
+        from caminus.ember.resident import language
+        self.assertEqual(language._known('\u4e2d\u6587'), ('Han',), 'a table word of no ASCII letters')
+        self.assertEqual(language._known('Espa\u00f1ol \u4e2d\u6587'), ('Han',),
+                         'the CJK word is read beside an accented one')
+        self.assertEqual(language._known('\u4e2d\u6587 Espa\u00f1ol'), ('Han',), 'in either order')
+        # the accented endonyms are not IN the table, so they still name no script -- and that is not new: the
+        # fallback still censuses their own Latin letters, which is the right script for them
+        self.assertEqual(language._known('Fran\u00e7ais'), ())
+        self.assertEqual(language.named('Fran\u00e7ais', 'config')['scripts'], ('Latin',),
+                         'an unknown name still censuses the script its letters are written in')
+        # a word is not matched by a fragment of it: the split must not find `zh` inside a longer word
+        self.assertEqual(language._known('Zhuang'), (), 'a word containing a code is not the code')
+
+    def test_a_third_script_majority_is_not_pooled_into_han_and_kana(self):
+        # #390 review P2 (r25): `_pooled` pooled Han+Kana whenever the pool merely tied or beat the largest
+        # single script, so two minorities outvoted a third script's plurality: `{'Han':6,'Kana':5,'Cyrillic':10}`
+        # named Han a corpus whose largest single script is Cyrillic. The pool names a language only when it
+        # CONTAINS the largest single script, which is the Japanese case (Han or Kana is itself the largest) and
+        # cannot be assembled from two minorities.
+        from caminus.ember.resident import language
+        self.assertEqual(language._pooled({'Han': 6, 'Kana': 5, 'Cyrillic': 10}, 21, 0),
+                         ('Cyrillic', 10 / 21), 'the largest single script wins, not the assembled pool')
+        # a Han/Kana tie is still the Japanese case: both scripts of the pool are the owner's, and `max` picks
+        # the first of the tied keys, which is Han, so the pool is named by `_hiragana` as usual
+        self.assertEqual(language._pooled({'Han': 5, 'Kana': 5}, 10, 0), ('Kana', 1.0),
+                         'a pool tie inside Han+Kana is not a third script')
+        self.assertEqual(language._pooled({'Han': 5, 'Kana': 5}, 10, 3), ('Kana', 1.0))
+        # the Japanese cases still pool: Han is the largest, or Kana is
+        self.assertEqual(language._pooled({'Han': 7, 'Kana': 1}, 8, 1), ('Kana', 1.0))
+        self.assertEqual(language._pooled({'Han': 6, 'Kana': 5}, 11, 0), ('Han', 11 / 11))
+        self.assertEqual(language._pooled({'Han': 15, 'Kana': 11}, 26, 0), ('Han', 1.0))
+
     def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
         # #390 review P1(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
         # `ember-next` without backticks was Han 15 against Latin 33, `derive` returned None, and each correct
@@ -4086,8 +4150,11 @@ for line in sys.stdin:
         # `--to Esperanto` has no script table, but its own letters are Latin, so since r24 the check censuses
         # Latin (the reviewer's safer shape) and the note says where that came from. Two shapes stay
         # `check: false`, and each says which it is: a name whose letters are in no script the census knows
-        # (Runic), and a name whose letters are split between known scripts with no majority (`ab 中文`, found
+        # (Runic), and a name whose letters are split between known scripts with no majority (`ab 中国`, found
         # by my own adversarial pass on `fa45f81`: the note used to claim its letters were in no known script).
+        # This example was `ab 中文` until #390 review P2 (r25) made `_known` split on every letter rather than
+        # `[a-z]`: `中文` IS a table word (`_SCRIPTS_FOR['中文']`), so the name now means Chinese -- which is what
+        # the table is for -- and the split case needs a spelling whose words are in no table.
         out=self.cmd('language',['--to','Esperanto'])
         self.assertEqual((out['language'],out['scripts'],out['check']),('Esperanto',['Latin'],True))
         self.assertIn('the script its name is written in',out['note'])
@@ -4097,10 +4164,16 @@ for line in sys.stdin:
         self.assertEqual((out['language'],out['scripts'],out['check']),('\u16a0\u16a2\u16a6\u16a8',[],False))
         self.assertIn('in no script this census knows',out['note'])
         self.assertNotIn('split between',out['note'])
-        out=self.cmd('language',['--to','ab \u4e2d\u6587'])
-        self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u6587',[],False))
+        out=self.cmd('language',['--to','ab \u4e2d\u56fd'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u56fd',[],False))
         self.assertIn('split between Han, Latin',out['note'],'the note names the scripts its letters are in')
         self.assertNotIn('in no script this census knows',out['note'],'its letters ARE in known scripts')
+        # and a name whose non-Latin word IS in the table now resolves to it: `中文` is `_SCRIPTS_FOR['中文']`,
+        # which `[a-z]+` could never match (#390 review P2, r25: `_known('Français')`/`_known('Español')` read
+        # no word at all, and any accented or non-Latin word was invisible to the table)
+        out=self.cmd('language',['--to','ab \u4e2d\u6587'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u6587',['Han'],True),
+                         'a word of the table inside the name names the script')
 
     def test_reading_the_language_creates_no_store_and_no_home(self):
         # review P2: `language` sat under `store=Store(home)`, so a typo'd `--home` was handed a directory and an

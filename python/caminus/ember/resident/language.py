@@ -127,7 +127,7 @@ _QUOTED = re.compile(r'「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\
                      r"|(?<![\w'])'[^'\n]*'(?![\w'])")
 
 
-def _strip_quoted(text):
+def _strip_quoted(text, own=None):
     """`text` with each citation removed, but a short quoted span kept: it is a term, not a quotation.
 
     A quote carries no signal that its author meant a citation — a markdown attribute, a shell snippet and a label
@@ -141,16 +141,28 @@ def _strip_quoted(text):
     forms used to cross lines, so a quotation opened in one paragraph and closed in another swallowed the prose
     between them (73 characters in, 6 out, measured) and a reply could never drift there (#390 review P2-2). A
     quotation that spans lines now stays in the census, the same documented cost as the straight form.
+
+    `own` is the owner's scripts, when the caller knows them (`drift_detail` does; `units()` does not): a span
+    whose dominant script is the owner's own is the owner's words in quotes, and stripping it deletes the
+    owner's units from the census. An English owner's reply that is one long English quotation plus one Chinese
+    sentence censused as Han 1.0 and `own 0` — a drift the owner never wrote (#390 review P2, r25). The
+    review's rule was "strip a span only when its dominant script differs from the surrounding prose", which
+    does not fix its own example: there the surrounding prose IS the Chinese sentence, so the English span still
+    differs from it and is still stripped. The owner's scripts are the reference that does not move with what
+    surrounds a quotation, and `own=None` keeps the old behaviour for the callers that have no owner.
     """
     def one(match):
         span = match.group(0)
-        if _census(prose(span[1:-1]))[1] < QUOTE_MIN_UNITS:
+        per, total = _census(prose(span[1:-1]))
+        if total < QUOTE_MIN_UNITS:
             return span
+        if own and max(per, key=per.get) in own:
+            return span          # the owner's own language in quotes is their word, not a citation
         return ' '
     return _QUOTED.sub(one, text)
 
 
-def prose(text):
+def prose(text, own=None):
     """The text without code and quotations: a code block or a cited sentence is not a reply's language.
 
     An unterminated fence (a reply cut off mid-block, or a ` ```markdown ` that never closes) truncates the rest:
@@ -165,7 +177,7 @@ def prose(text):
     word, and stripping it censused an otherwise-foreign reply as English and missed the drift (#390 review P2,
     r23). `_strip_quoted` applies the floor to every quote form, typographic ones included (#390 review P2-2).
     """
-    return _TICK.sub(' ', _strip_quoted(_FENCE.sub(' ', text or '')))
+    return _TICK.sub(' ', _strip_quoted(_FENCE.sub(' ', text or ''), own))
 
 
 def script_of(ch):
@@ -179,9 +191,9 @@ def script_of(ch):
     return ''
 
 
-def units(text):
+def units(text, own=None):
     """Units per script of a reply (see the module docstring), and their total: prose in, one census out."""
-    return _census(prose(text))
+    return _census(prose(text, own))
 
 
 def _census(text):
@@ -267,9 +279,11 @@ def drift_detail(text, scripts):
     if not scripts:
         return None
     if any(s in SPACELESS for s in scripts):
-        per, total = _census(_without_borrowed(text, scripts))   # that helper returns prose: one pass, not two
+        # that helper returns prose: one pass, not two, and it is told the owner's scripts so a quotation in the
+        # owner's own language stays in the census (`_strip_quoted`)
+        per, total = _census(_without_borrowed(text, scripts))
     else:
-        per, total = units(text)
+        per, total = units(text, scripts)
     foreign = {s: n for s, n in per.items() if s not in scripts}
     other = sum(foreign.values())
     own = total - other
@@ -303,7 +317,7 @@ def _without_borrowed(text, own):
     really did switch to another script while planting one owner-script term per clause reads as the owner's.
     """
     kept = []
-    for clause in _CLAUSE.split(prose(text)):
+    for clause in _CLAUSE.split(prose(text, own)):
         if any(script_of(ch) in own for ch in clause):
             per, _ = _census(clause)          # clauses come from `prose`, so the counter takes them as they are
             borrowed = [s for s in per if s not in own]
@@ -328,7 +342,7 @@ def _known(name):
     tag = key.replace('_', '-')
     if tag in _CODES:
         return _SCRIPTS_FOR[_CODES[tag]]
-    for word in re.findall(r'[a-z]+', tag):
+    for word in re.findall(r'[^\W\d_]+', tag):
         if word in _SCRIPTS_FOR:
             return _SCRIPTS_FOR[word]
         if word in _CODES:
@@ -447,8 +461,8 @@ def _pooled(per, total, hiragana=0):
     if total < MIN_UNITS:
         return None
     largest = max(per, key=per.get)
-    cjk = per.get('Han', 0) + per.get('Kana', 0)
-    if cjk and cjk >= per[largest]:
+    if largest in ('Han', 'Kana'):
+        cjk = per.get('Han', 0) + per.get('Kana', 0)
         kana = hiragana or per.get('Kana', 0) >= per.get('Han', 0)
         return ('Kana' if kana else 'Han'), cjk / total
     return largest, per[largest] / total
