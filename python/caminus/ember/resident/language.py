@@ -493,10 +493,16 @@ def _window(db):
     `from_home` opens the store read-only and cannot migrate it, so a home written before the column existed
     would raise here and derive the default for every session of it. The fallback reads what that database has,
     which is what the code before this filter did, and the next run that opens it writable adds the column.
+
+    Only that one refusal is a fallback: a corrupt store, a full disk or a held lock raises for the caller
+    instead of deriving a language from a guess that then holds with `check()` for the whole session (#390
+    review P2).
     """
     try:
         return list(db.execute(_GOALS, ('work',)))
-    except sqlite3.Error:
+    except sqlite3.OperationalError as exc:
+        if 'no such column' not in str(exc):
+            raise
         return list(db.execute(_GOALS_ANY))
 
 

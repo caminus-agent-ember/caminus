@@ -40,6 +40,13 @@ def from_human(source):
 # interrupt hold): `source` when the column has it, and for a row written before it, the two shapes every
 # non-human writer has always used — a leading `[` (every harness note) or mail.py's peer prefix. Callers bind
 # `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
+#
+# Known limit, and why `kind` cannot narrow it: a human row written before `source` existed whose text happens
+# to start with `[` (a pasted log line, the same text submitted twice) reads as a harness note here, so up-arrow
+# will not withdraw it and a held interrupt will not lift on it. Every pre-column writer used `nudge` for both
+# meanings — harness notes (runtime.py:732/1960/2046/2065, agenda.py:86, cli.py:1103/1158) and the human's own
+# plan-approval and submitted text (cli.py:1297) — so a kind test would move the misread, not remove it. Only
+# pre-column rows can be affected; every writer labels `source` explicitly now (#390 review P2-1).
 HUMAN_ROWS = ("source NOT IN (%s) AND substr(text,1,1)!='[' AND substr(text,1,?)!=?"
               % ','.join("'%s'" % s for s in NOT_THE_HUMAN))
 

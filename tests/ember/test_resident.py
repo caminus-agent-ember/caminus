@@ -3324,6 +3324,18 @@ for line in sys.stdin:
             self.assertEqual(language.from_home(old)['name'],'Chinese','the migrated database reads the same answer')
         finally:
             st.close()
+        # a database that is broken in another way is not an old one: the fallback catches only a missing
+        # `kind` column, so a store that cannot be read raises for the caller instead of deriving a language
+        # from the unfiltered query and holding it for the whole session (#390 review P2-3).
+        broken=sqlite3.connect(':memory:')
+        try:
+            self.assertRaises(sqlite3.OperationalError,language._window,broken)   # no `goals` table at all
+            broken.execute('CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, created REAL, kind TEXT)')
+            broken.execute('INSERT INTO goals VALUES(?,?,?,?)',('g1','fix it',1.0,'work'))
+            self.assertEqual([r[0] for r in language._window(broken)],['g1'],
+                             'a current database reads through the filter and never falls back')
+        finally:
+            broken.close()
 
     def test_a_request_answer_is_a_harness_note_and_a_compaction_restates_both_labels(self):
         # #390 review P2-4 (growth): the new `inbox.source` replaced the leading-`[` convention, and the
