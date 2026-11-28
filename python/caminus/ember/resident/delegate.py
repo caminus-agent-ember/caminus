@@ -9,6 +9,9 @@ from inside another goal:
   has no terminal and no gate on this machine: a filter cannot make a shell read-only (four review rounds each
   found another spelling that made an allow-listed host command run the child's own file), so its commands run
   only in the sandbox, where its folder is a read-only mount at /work and /box changes nothing outside itself;
+- reads are not scoped: `read`, `search` and `machine` see the same filesystem the parent can, so a child reads
+  a sibling goal's directory just as its parent does. The child is read-only, not blind, and its report can name
+  anything the parent could already read itself (#382 review);
 - depth 1: a child cannot delegate, so the tree is one level deep by construction;
 - caps: a step limit, a time limit and a dollar cap. The cap is config `delegate_usd` (0.50 by default) and a
   call's `cap_usd` may lower it, never raise it; reaching it pauses the child and the parent gets a partial
@@ -678,7 +681,14 @@ def _sweep_close(rt, r, outcome, state, summary):
     The close is the last thing written about this child, and a report without its spend reads as a free run
     (#382 review), so the row's model, provider, spend and cap always ride along. Spend and allowance are each the
     larger of the ledger and spend.json's total for the child (see _priced_but_unledgered), and the summary says
-    when the difference was real money rather than a rounding."""
+    when the difference was real money rather than a rounding.
+
+    The parent is told, too: a normal close emits `delegate_done` to it (run_child), so a sweep that closed the
+    row in silence freed the parent's child slot with no report ever arriving, and a parent waiting on the child
+    could not tell a crash from a child that never ran (#382 review, P2). The event carries the same facts minus
+    the summary and the skipped list, exactly as run_child's does; the full report stays in the row. It is
+    wrapped: sweep runs bare in the runtime loop, and a parent row that is gone, or a store that will not write,
+    must not end the daemon (the same reason _sweep_box wraps)."""
     spent = round(r['spend_usd'] or 0.0, 6)
     used = round(r['allowance_usd'] or 0.0, 6)
     priced, priced_allowance = _priced_but_unledgered(rt, r['child'])
@@ -693,6 +703,19 @@ def _sweep_close(rt, r, outcome, state, summary):
         child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome, state=state,
         spend_usd=spent, allowance_usd=used,
         cap_usd=r['cap_usd'] or 0.0, summary=summary), spend_usd=spent, allowance_usd=used)
+    # The row is a sqlite3.Row from sweep() and a dict from orphan(): plain indexing reads both, and a row without
+    # `parent` (a narrower SELECT later) reads as "no parent" rather than ending the runtime loop.
+    try:
+        parent = r['parent']
+    except (IndexError, KeyError):
+        parent = None
+    if parent:
+        try:
+            rt.store.event('delegate_done', dict(
+                child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome,
+                state=state, spend_usd=spent, allowance_usd=used, cap_usd=r['cap_usd'] or 0.0), parent)
+        except Exception:
+            pass                      # (a sweep close must not end the runtime loop: see the docstring)
 
 
 def orphan(rt, gid):
@@ -727,7 +750,7 @@ def sweep(rt):
 
     The box of every child closed here goes too: a child is not resumable, so `sandbox.sweep` keeping a paused
     goal's box keeps only garbage (#382 review)."""
-    for r in rt.store.db.execute("SELECT child,role,model,provider,cap_usd,spend_usd,allowance_usd,started "
+    for r in rt.store.db.execute("SELECT child,parent,role,model,provider,cap_usd,spend_usd,allowance_usd,started "
                                  "FROM delegates WHERE outcome=''").fetchall():
         # a direct read, not store.goal(): that raises on an unknown id, and this runs bare in the runtime loop,
         # so one row whose goal is gone (a partial restore) would end the daemon on every pass and leave the row

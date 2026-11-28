@@ -3750,6 +3750,44 @@ for line in sys.stdin:
             self.assertEqual(open_rows,0,'no crash-window row is left open')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_sweep_close_tells_the_parent_as_run_childs_close_does(self):
+        # a normal close emits `delegate_done` to the parent (run_child); sweep closed the row and deleted the box in
+        # silence, so the parent's child slot freed with no report ever arriving and a parent waiting on a child
+        # could not tell a crash from one that never ran (#382 review, P2). The event carries the row's own facts.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            done=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(done,parent,'m','prov','worker',.5)
+            rt.store.delegate_spend(done,.25,.3)
+            rt.store.db.execute("UPDATE goals SET state='completed' WHERE id=?",(done,))
+            live=rt.store._enqueue('c2',kind='delegate')
+            rt.store.delegate_add(live,parent,'m','prov','reviewer',.5)
+            rt.store.delegate_spend(live,.05,.0)
+            delegate.sweep(rt)
+            told=[e for e in rt.store.events() if e['kind']=='delegate_done' and e['goal']==parent]
+            self.assertEqual(sorted(e['data']['child'] for e in told),sorted([done,live]),
+                             'every closed child is reported')
+            by_child={e['data']['child']:e['data'] for e in told}
+            self.assertEqual(by_child[done]['outcome'],'completed','the goal\'s own state names the outcome')
+            self.assertEqual(by_child[done]['spend_usd'],.25,'the event carries the spend the row closed with')
+            self.assertEqual(by_child[done]['allowance_usd'],.3)
+            self.assertEqual(by_child[done]['cap_usd'],.5)
+            self.assertEqual((by_child[done]['role'],by_child[done]['provider']),('worker','prov'))
+            self.assertEqual(by_child[live]['outcome'],'orphaned','a run that ended closes as orphaned')
+            # run_child's event leaves the summary and the skipped list in the row alone
+            self.assertNotIn('summary',by_child[done])
+            self.assertEqual(json.loads(rt.store.delegate(done)['report'])['outcome'],'completed',
+                             'the full report is still in the row')
+            # a parent row that is gone must not end the loop: sweep runs bare in the runtime loop
+            orphan=rt.store._enqueue('c3',kind='delegate')
+            rt.store.delegate_add(orphan,'a'*32,'m','prov','worker',.5)
+            rt.store.db.execute('DELETE FROM goals WHERE id=?',('a'*32,))
+            delegate.sweep(rt)
+            self.assertEqual(rt.store.delegate(orphan)['outcome'],'orphaned')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_parent_whose_goal_row_is_gone_does_not_raise_in_the_child(self):
         # parent_gone() read the parent with store.goal(), which raises on an unknown id: a hand-restored store
         # missing the parent row turned the child's run and its stop check into a raw ValueError instead of a
