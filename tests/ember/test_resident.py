@@ -3182,11 +3182,17 @@ for line in sys.stdin:
         # Chinese goals are not renamed by it: their prose has no kana
         for zh in ('修复登录接口的 bug', '更新设计文档', '整理依赖关系', '给 CLI 加一个 --json 选项'):
             self.assertEqual(language.derive([zh])['name'], 'Chinese', zh)
-        # the cost, pinned: an UNQUOTED kana term inside a Chinese goal names Japanese, because a script
-        # cannot tell a borrowed word from prose; a Japanese session holds a Chinese reply the other way, and
-        # `--to Chinese` is the setting for that owner
-        self.assertEqual(language.derive(['修复 docs 里的テスト'])['name'], 'Japanese',
-                         'an unquoted kana term is the documented cost')
+        # the cost this fix removes, pinned the other way now: `修复 docs 里的テスト` is 4 Han and 3 KATAKANA
+        # with no hiragana — a borrowed term, not Japanese prose — so the goal stays Chinese (#390 review P2)
+        self.assertEqual(language.derive(['修复 docs 里的テスト'])['name'], 'Chinese',
+                         'an unquoted KATAKANA term is a loanword, not the owner writing Japanese')
+        # the split inside the pool, spelled out: same "Kana present", two answers
+        self.assertEqual(language._written('修复 docs 里的テスト'), ({'Han': 4, 'Latin': 4, 'Kana': 3}, 11, 0),
+                         'katakana only: not one hiragana in the pool')
+        self.assertEqual(language._written('国際化対応を実装'), ({'Han': 7, 'Kana': 1}, 8, 1),
+                         'one hiragana particle is Japanese grammar')
+        # a goal written entirely in katakana is still Japanese: no Han prose to be Chinese around
+        self.assertEqual(language.derive(['テストをなおして'])['name'], 'Japanese', 'katakana terms, hiragana grammar')
         # the shape a term actually arrives in, a quotation, stays out of the census (#390 review P2, r23)
         self.assertEqual(language.derive(['把 docs 里的「テスト」这一节改掉'])['name'], 'Chinese',
                          'a quoted kana term is a citation, not the owner\'s prose')
@@ -3194,6 +3200,10 @@ for line in sys.stdin:
         # still names Chinese and `--to Japanese` is the answer for that owner
         self.assertEqual(language.derive(['認証処理不具合修正'])['name'], 'Chinese',
                          'kanji only is Chinese by its letters: the documented limit, not a defect')
+        # and the cost that remains, pinned: an unquoted HIRAGANA word is the one kana shape a Chinese goal
+        # cannot carry, because hiragana is Japanese grammar and not a loanword's script
+        self.assertEqual(language.derive(['修复 ひらがな 这一节'])['name'], 'Japanese',
+                         'an unquoted hiragana word still reads as Japanese prose: the documented cost')
 
     def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
         # #390 review P1(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
@@ -3206,7 +3216,7 @@ for line in sys.stdin:
             '\u7136\u540e\u63a8\u9001\u5230 ember-next \u5206\u652f\u3002')
         reply='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
         self.assertEqual(language.letters(zh),({'Han':15,'Latin':33},48),'the letters alone read the paths')
-        self.assertEqual(language._written(zh),({'Han':15},15),'the identifiers are not the owner\'s prose')
+        self.assertEqual(language._written(zh),({'Han':15},15,0),'the identifiers are not the owner\'s prose')
         self.assertEqual(language.derive([zh])['name'],'Chinese')
         self.assertEqual(language.derive([zh]*3)['name'],'Chinese','three such goals used to be Latin-majority')
         # the pre-fix consequence, pinned: an owner the codon read as Latin was nudged on this correct reply.
@@ -3217,11 +3227,11 @@ for line in sys.stdin:
         self.assertIsNone(language.drift(reply,('Han',)),'a correct Chinese reply is not a drift')
         # the same discount must not name a language from an English goal that only names identifiers: it has too
         # few units, and Latin names no language anyway
-        self.assertEqual(language._written('tests/ember/test_resident.py ember-next'),({},0))
+        self.assertEqual(language._written('tests/ember/test_resident.py ember-next'),({},0,0))
         self.assertIsNone(language.derive(['Please fix tests/ember/test_resident.py and push it.']),
                           'an English goal around a path is still a Latin corpus')
         # a spaceless script inside an identifier-shaped token is still the owner's word
-        self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2))
+        self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2,0))
 
     def test_a_language_named_by_its_word_or_its_iso_code_censuses_its_script(self):
         # #390 review P2-1: `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,

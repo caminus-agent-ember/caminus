@@ -69,6 +69,9 @@ _RANGES = sorted([
 ])
 _STARTS = [r[0] for r in _RANGES]
 SPACELESS = ('Han', 'Kana')
+# Hiragana proper, the iteration marks `ゝゞゟ` included: the grammar signal `_pooled` reads (`_hiragana`).
+# The voiced-sound marks at 0x3099/0x309A belong to katakana as well, so they are not in here.
+_HIRAGANA = ((0x3041, 0x3096), (0x309D, 0x309F))
 
 # A language name reads as its script, so `agent language NAME Chinese` knows what to census without a model.
 # Latin is the default and the widest family; an unusual language can still be named (the prompt follows it),
@@ -204,6 +207,25 @@ def _census(text):
     if script:
         per[script] = per.get(script, 0) + (run if script in SPACELESS else 1)
     return per, sum(per.values())
+
+
+def _hiragana(ch):
+    """One hiragana letter: the kana Japanese grammar is written in, not the katakana a loanword arrives in.
+
+    `_RANGES` pools hiragana and katakana as one `Kana` script, and that pool cannot tell a Japanese goal from a
+    Chinese one carrying an unquoted Japanese term: `修复 docs 里的テスト` is 4 Han and 3 katakana, and
+    `国際化対応を実装` is 7 Han and 1 kana (review P2). The split inside the pool is the signal. Japanese grammar —
+    particles (`を`, `の`, `は`), okurigana (`しました`), the copula — is hiragana, so Japanese prose always carries
+    some; a term borrowed into Chinese prose is written in katakana (`テスト`, `コンピュータ`), the script Japanese
+    uses for loanwords, and hiragana inside a Chinese sentence is not a thing.
+
+    So `_pooled` names a Han+Kana pool Kana when it holds any hiragana, or when katakana is the majority (a goal
+    written entirely in katakana is still Japanese). The costs, pinned in the test: one unquoted hiragana word
+    (`修复 ひらがな 这一节`) still flips a Chinese goal, and a katakana term longer than the Han prose does too.
+    `_HIRAGANA` leaves out 0x3099/0x309A: those voiced-sound marks are shared with katakana.
+    """
+    o = ord(ch)
+    return any(first <= o <= last for first, last in _HIRAGANA)
 
 
 def drift(text, scripts):
@@ -377,15 +399,21 @@ def _written(text):
     owner's, so `修复` next to a path counts. The cost is a hyphenated English word (`well-known`) counted with
     the identifiers; a goal of nothing but identifiers has too few units to name a language at all, which is
     the right answer for it.
+
+    Returns `(per, total, hiragana)`: the census, its size, and how many of its kana are hiragana. The third
+    is counted here rather than in a helper of its own so a prompt is still census'd in one pass (`_census`'s
+    rule), and it is what `_pooled` reads to tell Japanese prose from a Japanese term inside Chinese prose.
     """
-    per = {}
+    per, total, hiragana = {}, 0, 0
     for token in prose(text or '').split():
         ident = _identifier(token)
         for ch in token:
             s = script_of(ch)
             if s and not (ident and s == 'Latin'):
                 per[s] = per.get(s, 0) + 1
-    return per, sum(per.values())
+                total += 1
+                hiragana += _hiragana(ch)
+    return per, total, hiragana
 
 
 def _identifier(token):
@@ -393,41 +421,49 @@ def _identifier(token):
     return any(ch.isdigit() or ch in '/\\._-:@=~' for ch in token)
 
 
-def _pooled(per, total):
+def _pooled(per, total, hiragana=0):
     """(script, share) the census names, Han and Kana pooled, or None below MIN_UNITS.
 
     One function so `_decisive` and the Latin stop in `derive` read the same comparison: the review's P1 was
     two callers comparing scripts at different scales, and a second copy here would let them drift apart again.
 
-    Any kana at all in a Han+Kana pool makes it Kana, not a share of it. The first fix named Kana only at
-    `KANA_SHARE` (.15) of the pool, and a kanji-heavy goal missed it: `国際化対応を実装` is 7 Han and 1 Kana
-    (.125), `認証処理不具合修正` has no kana at all, and both derived `Chinese` — so every correct Japanese
-    reply of that session was a `Kana` drift against `('Han',)`, the P1 consequence in a narrower shape
-    (my own review). Measured over 13 real Japanese goals and 15 Chinese ones, no threshold from .15 down to
-    .01 misnamed a single Chinese goal as Japanese, because Chinese prose has no kana; every threshold above
-    .01 still missed 8 of the 13 Japanese ones. The cost is the other direction and is documented in the test:
-    a Chinese goal that carries an unquoted Japanese term is named Japanese, and `_strip_quoted` keeps a
-    *quoted* term (`把 docs 里的「テスト」这一节改掉`) out of the census, which is the shape a term actually
-    arrives in.
+    A Han+Kana pool is Kana when it holds any hiragana, and Han otherwise unless katakana is the majority. The
+    first fix named Kana only at `KANA_SHARE` (.15) of the pool, and a kanji-heavy goal missed it:
+    `国際化対応を実装` is 7 Han and 1 Kana (.125), so it derived `Chinese` and every correct Japanese reply of
+    that session was a `Kana` drift against `('Han',)` (my own review) — so "any kana at all" replaced the share,
+    which then named a Chinese goal Japanese for one unquoted Japanese term (review P2).
+
+    Neither a share nor bare presence can separate the two; the split *inside* the pool can, and `_hiragana`
+    says why: Japanese grammar is hiragana, so Japanese prose always carries some, while a term borrowed into
+    Chinese prose is katakana. `修复 docs 里的テスト` (4 Han, 3 katakana, no hiragana) is Chinese and
+    `国際化対応を実装` (7 Han, 1 hiragana) is Japanese, where the pre-fix code saw the same "kana present".
+
+    The costs, pinned in the test: an unquoted *hiragana* word in a Chinese goal (`修复 ひらがな 这一节`) still
+    flips it, and so does a katakana term longer than the goal's Han prose; `_strip_quoted` keeps a *quoted*
+    term (`把 docs 里的「テスト」这一节改掉`) out of the census, which is the shape a term actually arrives in.
+    A goal of kanji only (`認証処理不具合修正`) is the same letters as Chinese and still names Chinese: no kana
+    rule can separate those, and `--to Japanese` is the answer for that owner.
     """
     if total < MIN_UNITS:
         return None
     largest = max(per, key=per.get)
     cjk = per.get('Han', 0) + per.get('Kana', 0)
     if cjk and cjk >= per[largest]:
-        return ('Kana' if per.get('Kana', 0) else 'Han'), cjk / total
+        kana = hiragana or per.get('Kana', 0) >= per.get('Han', 0)
+        return ('Kana' if kana else 'Han'), cjk / total
     return largest, per[largest] / total
 
 
-def _decisive(per, total):
+def _decisive(per, total, hiragana=0):
     """The language a letter census names, else None: one script at DERIVE_SHARE of at least MIN_UNITS letters.
 
     Han and Kana are pooled for the share test, as the module docstring and the docs row say they are. A plain
     Japanese goal is Han-majority with kana mixed in (`認証処理の不具合を修正して、変更内容を報告してください。`
     is 15 Han and 11 Kana), so testing the largest single script alone found 0.58 and named nothing, and every
-    correct Japanese reply of that session was recorded as a drift (#390 review P1).
+    correct Japanese reply of that session was recorded as a drift (#390 review P1). Which of the two the pool
+    names is `_pooled`'s question, and `hiragana` is the evidence it reads it by.
     """
-    who = _pooled(per, total)
+    who = _pooled(per, total, hiragana)
     if not who:
         return None
     script, share = who
@@ -463,17 +499,18 @@ def derive(prompts):
     Spanish owner "your human works in English" and steer their replies there; `--to LANGUAGE` is the setting
     for an owner who writes a Latin-script language other than English.
     """
-    per, total = {}, 0
+    per, total, hiragana = {}, 0, 0
     for p in prompts:
-        more, n = _written(p or '')
+        more, n, kana = _written(p or '')
         if not n:
             continue
         total += n
+        hiragana += kana
         for script, count in more.items():
             per[script] = per.get(script, 0) + count
-        if (language := _decisive(per, total)):
+        if (language := _decisive(per, total, hiragana)):
             return language
-        if (who := _pooled(per, total)) and who[0] == 'Latin' and who[1] >= DERIVE_SHARE:
+        if (who := _pooled(per, total, hiragana)) and who[0] == 'Latin' and who[1] >= DERIVE_SHARE:
             return None                            # a Latin prefix is the default, and it pins the session
     return None
 
