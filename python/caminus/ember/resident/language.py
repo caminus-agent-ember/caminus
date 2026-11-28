@@ -41,6 +41,7 @@ WHOLE_MIN_UNITS = 3    # a reply with none of the owner's units at all is anothe
 DRIFT_EVERY = 3        # assistant turns between two nudges on one goal (the issue's "at most once every N turns")
 OTHER_SHARE = .5       # "most letters of a reply are in another script": a strict majority
 DERIVE_SHARE = .6      # your goals name a language only when one script holds this share of their letters
+KANA_SHARE = .15       # kana at this share of Han+Kana is Japanese, not Chinese (kanji alone, or mostly, is Chinese)
 QUOTE_MIN_UNITS = 3    # a straight-quoted span shorter than this is a term (`"on"`, `"开"`), not a citation
 
 # (first, last, script), sorted by first; Unicode blocks, letters only where a block mixes letters and digits
@@ -95,6 +96,25 @@ _SCRIPTS_FOR['한국어'] = ('Hangul',)
 
 _LANG_OF = {'Cyrillic': 'Russian', 'Greek': 'Greek', 'Arabic': 'Arabic', 'Hebrew': 'Hebrew',
             'Devanagari': 'Hindi', 'Thai': 'Thai', 'Hangul': 'Korean', 'Kana': 'Japanese', 'Han': 'Chinese'}
+
+# An ISO 639 code or a regional tag names the language as well as its English word does, and a tag is what a
+# person copies from a browser: `--to zh-CN` censused Latin (the name's own spelling) and then held a correct
+# Chinese reply as a drift (#390 review P2-1). Only codes whose language the table knows are here; an unknown
+# code still falls back to the name's own letters, like any other name.
+_CODES = {'zh': 'chinese', 'zh-cn': 'chinese', 'zh-hans': 'chinese', 'zh-sg': 'chinese',
+          'zh-tw': 'chinese', 'zh-hant': 'chinese', 'zh-hk': 'chinese',
+          'ja': 'japanese', 'jp': 'japanese', 'ko': 'korean', 'kr': 'korean', 'ru': 'russian',
+          'uk': 'ukrainian', 'bg': 'bulgarian', 'sr': 'serbian', 'mk': 'macedonian', 'be': 'belarusian',
+          'el': 'greek', 'ar': 'arabic', 'fa': 'persian', 'ur': 'urdu', 'he': 'hebrew', 'yi': 'yiddish',
+          'hi': 'hindi', 'mr': 'marathi', 'ne': 'nepali', 'sa': 'sanskrit', 'th': 'thai',
+          'en': 'english', 'fr': 'french', 'de': 'german', 'es': 'spanish', 'pt': 'portuguese',
+          'it': 'italian', 'nl': 'dutch', 'sv': 'swedish', 'no': 'norwegian', 'da': 'danish',
+          'fi': 'finnish', 'pl': 'polish', 'cs': 'czech', 'sk': 'slovak', 'hu': 'hungarian',
+          'tr': 'turkish', 'id': 'indonesian', 'ms': 'malay', 'vi': 'vietnamese', 'ro': 'romanian',
+          'ca': 'catalan', 'eu': 'basque', 'ga': 'irish', 'cy': 'welsh', 'et': 'estonian',
+          'lv': 'latvian', 'lt': 'lithuanian', 'sl': 'slovenian', 'hr': 'croatian', 'sq': 'albanian',
+          'az': 'azerbaijani', 'uz': 'uzbek', 'tl': 'tagalog', 'fil': 'filipino', 'ha': 'hausa',
+          'yo': 'yoruba', 'ig': 'igbo', 'zu': 'zulu', 'xh': 'xhosa', 'af': 'afrikaans', 'sw': 'swahili'}
 
 _FENCE = re.compile(r'```.*?(?:```|\Z)', re.S)      # an unterminated fence runs to the end of the reply
 _TICK = re.compile(r'`[^`\n]*`')
@@ -272,21 +292,45 @@ def _without_borrowed(text, own):
     return ' '.join(kept)
 
 
+def _known(name):
+    """The scripts of a name the table knows, else (): its own spelling, an ISO code, or a language word in it.
+
+    People name a language the way the place they copied it from spells it: `Simplified Chinese`, `Chinese
+    (Simplified)`, `zh-CN`, `ja`. An exact lookup missed every one of those and read the name's own Latin
+    letters instead, so a Chinese session's correct replies were censused as Latin drifts and nudged (#390
+    review P2-1). A word inside the name is enough, because a language name is the word that carries the
+    meaning (`Simplified`, `Traditional`, `(Brazil)` do not name a script).
+    """
+    key = ' '.join(str(name or '').strip().lower().split())
+    if key in _SCRIPTS_FOR:
+        return _SCRIPTS_FOR[key]
+    tag = key.replace('_', '-')
+    if tag in _CODES:
+        return _SCRIPTS_FOR[_CODES[tag]]
+    for word in re.findall(r'[a-z]+', tag):
+        if word in _SCRIPTS_FOR:
+            return _SCRIPTS_FOR[word]
+        if word in _CODES:
+            return _SCRIPTS_FOR[_CODES[word]]
+    return ()
+
+
 def named(name, source):
     """The owner's language as the prompt and the check use it: its name, its scripts, where it came from.
 
-    The table knows the languages people usually name. For one it does not, a configured name (`--to पाली`) is
-    read as the script it is written in, when its own letters are in one: leaving the drift check off for such
-    a name let a session run for days unheld with one log line as the only sign of it (#390 review P2). A name
-    written in Latin letters (`Esperanto`, `Pali`) therefore censuses Latin, which still holds a reply that
-    leaves Latin script altogether; the cost is the other direction, a Pali session in Devanagari that is
-    nudged for it, which is why the CLI says where the scripts came from.
+    The table knows the languages people usually name, under the spelling, the ISO code and the words of the
+    name (`_known`). For a name it does not know, a configured one (`--to पाली`) is read as the script it is
+    written in, when its own letters are in one: leaving the drift check off for such a name let a session run
+    for days unheld with one log line as the only sign of it (#390 review P2). A name written in Latin letters
+    (`Esperanto`, `Pali`) therefore censuses Latin, which still holds a reply that leaves Latin script
+    altogether; the cost is the other direction, a Pali session in Devanagari that is nudged for it, which is
+    why the CLI says where the scripts came from.
 
     Only config names fall back: a derived name is ours to keep in the table (`_LANG_OF`), and a derived name
     with no table must stay visible as `scripts == ()` so the test that guards `_LANG_OF` keeps its teeth.
     """
     name = str(name or '').strip() or DEFAULT
-    scripts = _SCRIPTS_FOR.get(name.lower(), ())
+    scripts = _known(name)
     if not scripts and source == 'config' and census_of(name) == 'name':
         per, _total = letters(name)
         scripts = (max(per, key=per.get),)
@@ -300,7 +344,7 @@ def census_of(name):
     a dozen assertions, and the one caller that must tell the owner which case it got is the CLI.
     """
     name = str(name or '').strip() or DEFAULT
-    if _SCRIPTS_FOR.get(name.lower()):
+    if _known(name):
         return 'table'
     per, total = letters(name)
     if per and per[max(per, key=per.get)] * 2 > total:
@@ -324,17 +368,61 @@ def letters(text):
     return per, sum(per.values())
 
 
-def _decisive(per, total):
-    """The language a letter census names, else None: one script at DERIVE_SHARE of at least MIN_UNITS letters."""
+def _written(text):
+    """`letters` over the owner's prose, with a Latin path, module or branch name left out of the census.
+
+    Every Latin letter counted, so a Chinese goal that names `tests/ember/test_resident.py` and `ember-next`
+    put 33 Latin units against 15 Han and derived nothing (#390 review P1). A whitespace token that carries a
+    digit or one of the separators a path, a flag or a branch name uses is not the owner's prose, and its Latin
+    letters are not their words. Only Latin is discounted: a spaceless script inside such a token is still the
+    owner's, so `修复` next to a path counts. The cost is a hyphenated English word (`well-known`) counted with
+    the identifiers; a goal of nothing but identifiers has too few units to name a language at all, which is
+    the right answer for it.
+    """
+    per = {}
+    for token in prose(text or '').split():
+        ident = _identifier(token)
+        for ch in token:
+            s = script_of(ch)
+            if s and not (ident and s == 'Latin'):
+                per[s] = per.get(s, 0) + 1
+    return per, sum(per.values())
+
+
+def _identifier(token):
+    """A token that is a path, a flag, a module or a code name rather than a word of the owner's prose."""
+    return any(ch.isdigit() or ch in '/\\._-:@=~' for ch in token)
+
+
+def _pooled(per, total):
+    """(script, share) the census names, Han and Kana pooled, or None below MIN_UNITS.
+
+    One function so `_decisive` and the Latin stop in `derive` read the same comparison: the review's P1 was
+    two callers comparing scripts at different scales, and a second copy here would let them drift apart again.
+    """
     if total < MIN_UNITS:
         return None
-    script = max(per, key=per.get)
-    if per[script] / total < DERIVE_SHARE:
+    largest = max(per, key=per.get)
+    cjk = per.get('Han', 0) + per.get('Kana', 0)
+    if cjk and cjk >= per[largest]:
+        return ('Kana' if per.get('Kana', 0) >= KANA_SHARE * cjk else 'Han'), cjk / total
+    return largest, per[largest] / total
+
+
+def _decisive(per, total):
+    """The language a letter census names, else None: one script at DERIVE_SHARE of at least MIN_UNITS letters.
+
+    Han and Kana are pooled for the share test, as the module docstring and the docs row say they are. A plain
+    Japanese goal is Han-majority with kana mixed in (`認証処理の不具合を修正して、変更内容を報告してください。`
+    is 15 Han and 11 Kana), so testing the largest single script alone found 0.58 and named nothing, and every
+    correct Japanese reply of that session was recorded as a drift (#390 review P1).
+    """
+    who = _pooled(per, total)
+    if not who:
         return None
-    if script == 'Han' and per.get('Kana', 0) >= .15 * (per['Han'] + per.get('Kana', 0)):
-        script = 'Kana'                            # kanji and kana together: Japanese, not Chinese
-    if script == 'Latin':
-        return None                                # one script, many languages: not a derivation
+    script, share = who
+    if share < DERIVE_SHARE or script == 'Latin':
+        return None                                # (one script, many languages: Latin is no derivation)
     if (language := _LANG_OF.get(script)):
         return named(language, 'your goals')
     return None
@@ -350,10 +438,15 @@ def derive(prompts):
     first one that had already named the session, and a pin kept on the runtime hid that from every other
     reader (review P2).
 
+    A prefix that is decisively Latin pins the session too, as the default: `derive(['Fix the build please',
+    'Translate this into English: Привет, мир.…'])` returned Russian, so a later goal in another script renamed
+    an English session and nudged its replies (#390 review P2-2). Latin names no language (below), but it is an
+    answer, and this is the same first-decisive-prefix rule read in the other direction.
+
     Read as letters over prose: an owner who writes English around a pasted line in another script is English,
     and one excerpt cannot name the session (a wrong name changes the prompt and nudges every reply of it).
-    Fenced code is not the owner's prose either. Japanese is kanji and kana together, so Kana shares the count
-    with Han instead of splitting it.
+    Fenced code is not the owner's prose either, and neither is a path or a branch name (`_written`). Japanese
+    is kanji and kana together, so Kana shares the count with Han instead of splitting it.
 
     Latin is the exception: English, Spanish, French and German are one script, so a Latin-majority corpus
     names no language (None, and the caller keeps the documented default). Naming it English would tell a
@@ -362,7 +455,7 @@ def derive(prompts):
     """
     per, total = {}, 0
     for p in prompts:
-        more, n = letters(p or '')
+        more, n = _written(p or '')
         if not n:
             continue
         total += n
@@ -370,12 +463,31 @@ def derive(prompts):
             per[script] = per.get(script, 0) + count
         if (language := _decisive(per, total)):
             return language
+        if (who := _pooled(per, total)) and who[0] == 'Latin' and who[1] >= DERIVE_SHARE:
+            return None                            # a Latin prefix is the default, and it pins the session
     return None
 
 
 # Created order, never `position`: a queue reorder rewrites `position` (store.queue_move), and the corpus
 # a session derives its language from must not change under the owner, the CLI or a restart for that reason.
-_GOALS = 'SELECT id, prompt FROM goals ORDER BY created, id LIMIT 8'
+# Only `work` goals are the owner's words: a free or dream goal's text is the harness's (INVITATION is about 1,644
+# Latin letters), and counting it read the loop's own prose as the human's, so a stretch queued before the
+# owner's first goal left a Chinese owner on the default (#390 review P2-3).
+_GOALS = 'SELECT id, prompt FROM goals WHERE kind=? ORDER BY created, id LIMIT 8'
+_GOALS_ANY = 'SELECT id, prompt FROM goals ORDER BY created, id LIMIT 8'   # a database before the `kind` column
+
+
+def _window(db):
+    """The goal window from any connection: the work goals, or every goal on a database without `kind`.
+
+    `from_home` opens the store read-only and cannot migrate it, so a home written before the column existed
+    would raise here and derive the default for every session of it. The fallback reads what that database has,
+    which is what the code before this filter did, and the next run that opens it writable adds the column.
+    """
+    try:
+        return list(db.execute(_GOALS, ('work',)))
+    except sqlite3.Error:
+        return list(db.execute(_GOALS_ANY))
 
 
 def owner(rt):
@@ -393,7 +505,7 @@ def owner(rt):
     if name:
         return named(name, 'config')
     try:
-        rows = list(rt.store.db.execute(_GOALS))
+        rows = _window(rt.store.db)
         key = tuple(r['id'] for r in rows)
     except sqlite3.Error:
         return named(DEFAULT, 'default')            # a store error is not an answer to cache
@@ -433,7 +545,7 @@ def from_home(home, config=None):
             db = sqlite3.connect('file:%s?mode=ro' % urllib.parse.quote(str(store)), uri=True)
             try:
                 db.row_factory = sqlite3.Row
-                prompts = [r['prompt'] for r in db.execute(_GOALS)]
+                prompts = [r['prompt'] for r in _window(db)]
             finally:
                 db.close()
         except sqlite3.Error:

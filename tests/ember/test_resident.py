@@ -3133,6 +3133,200 @@ for line in sys.stdin:
         self.assertEqual((out['language'],out['source']),('English','default'))
         self.assertIn('--to LANGUAGE',out['note'])
 
+    def test_a_plain_japanese_goal_names_japanese_and_its_reply_is_held(self):
+        # #390 review P1(a): `_decisive` ran the DERIVE_SHARE test on the largest SINGLE script, so a plain
+        # Japanese goal (Han 15 against Kana 11: Han is .58 of the letters) derived nothing, `owner` fell back to
+        # the default and `check` held every correct Japanese reply to `('Latin',)`. Han and Kana are pooled for
+        # the share now, which is what the module docstring and the docs row already said they were.
+        from caminus.ember.resident import language
+        jp=('\u8a8d\u8a3c\u51e6\u7406\u306e\u4e0d\u5177\u5408\u3092\u4fee\u6b63\u3057\u3066\u3001'
+            '\u5909\u66f4\u5185\u5bb9\u3092\u5831\u544a\u3057\u3066\u304f\u3060\u3055\u3044\u3002')
+        jp2='\u5931\u6557\u3057\u305f\u30c6\u30b9\u30c8\u3092\u4fee\u6b63\u3057\u3066\u5909\u66f4\u3092\u9001\u4fe1'
+        reply=('\u8a8d\u8a3c\u51e6\u7406\u3092\u4fee\u6b63\u3057\u307e\u3057\u305f\u3002'
+               '\u30c6\u30b9\u30c8\u306f\u3059\u3079\u3066\u901a\u3063\u3066\u3044\u307e\u3059\u3002')
+        # the defect's own numbers: neither script reaches DERIVE_SHARE alone
+        self.assertEqual(language.letters(jp),({'Han':15,'Kana':11},26),'a plain Japanese goal is Han-majority')
+        self.assertEqual((language.derive([jp])['name'],language.derive([jp])['scripts']),('Japanese',('Han','Kana')),
+                         'kanji and kana together are the one language the goal is written in')
+        self.assertEqual(language.derive([jp2])['name'],'Japanese')
+        # the consequence the review names: measured against Latin, a correct reply is a Kana drift
+        self.assertEqual(language.drift(reply,('Latin',)),('Kana',1.0),'the pre-fix consequence, pinned')
+        self.assertIsNone(language.drift(reply,('Han','Kana')),'a correct Japanese reply is not a drift')
+        # and through `check`, which is what the turn actually calls
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue(jp)
+            self.assertEqual(language.check(rt,gid,reply),'','no nudge for a reply in the owner\'s own scripts')
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
+                'and no drift event either')
+            self.assertEqual((language.owner(rt)['name'],language.from_home(self.home)['name']),
+                             ('Japanese','Japanese'),'the turn and the CLI read the same derivation')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
+        # #390 review P1(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
+        # `ember-next` without backticks was Han 15 against Latin 33, `derive` returned None, and each correct
+        # Chinese reply was nudged back to the default. A path, a module or a branch name is a term, not the
+        # owner's prose: `_written` leaves its Latin letters out of the census and only Latin (`修复` next to a
+        # path still counts, and a spaceless script has no letters to mistake for an identifier).
+        from caminus.ember.resident import language
+        zh=('\u4fee\u590d tests/ember/test_resident.py \u91cc\u5931\u8d25\u7684\u6d4b\u8bd5\uff0c'
+            '\u7136\u540e\u63a8\u9001\u5230 ember-next \u5206\u652f\u3002')
+        reply='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        self.assertEqual(language.letters(zh),({'Han':15,'Latin':33},48),'the letters alone read the paths')
+        self.assertEqual(language._written(zh),({'Han':15},15),'the identifiers are not the owner\'s prose')
+        self.assertEqual(language.derive([zh])['name'],'Chinese')
+        self.assertEqual(language.derive([zh]*3)['name'],'Chinese','three such goals used to be Latin-majority')
+        # the pre-fix consequence, pinned: an owner the codon read as Latin was nudged on this correct reply.
+        # The share is the clause's, not 1.0: the `(base ember-next)` parenthetical is Latin and `PR` is a term.
+        hit=language.drift(reply,('Latin',))
+        self.assertEqual(hit[0],'Han','a correct Chinese reply was the drift')
+        self.assertGreaterEqual(hit[1],.5,'a clause mostly in the owner\'s borrowed script is the drift')
+        self.assertIsNone(language.drift(reply,('Han',)),'a correct Chinese reply is not a drift')
+        # the same discount must not name a language from an English goal that only names identifiers: it has too
+        # few units, and Latin names no language anyway
+        self.assertEqual(language._written('tests/ember/test_resident.py ember-next'),({},0))
+        self.assertIsNone(language.derive(['Please fix tests/ember/test_resident.py and push it.']),
+                          'an English goal around a path is still a Latin corpus')
+        # a spaceless script inside an identifier-shaped token is still the owner's word
+        self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2))
+
+    def test_a_language_named_by_its_word_or_its_iso_code_censuses_its_script(self):
+        # #390 review P2-1: `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,
+        # `zh-CN`, `zh` and `ja` were unknown and fell back to their own Latin letters: a session set up with any
+        # of them censused Latin and held every correct Chinese reply as a drift. The language word inside the
+        # name and an ISO 639 code both name the script now; a name whose letters name no script still falls back
+        # to its spelling (Pali, Runic), which is the r24 shape and is pinned below.
+        from caminus.ember.resident import language
+        for name in ('Simplified Chinese','Chinese (Simplified)','Traditional Chinese','zh-CN','zh','zh_TW',
+                     'zh-Hans'):
+            who=language.named(name,'config')
+            self.assertEqual(who['scripts'],('Han',),'%s names Han' % name)
+            self.assertEqual(language.census_of(name),'table','%s is read from the table' % name)
+        self.assertEqual(language.named('ja','config')['scripts'],('Han','Kana'),'a code names both Japanese scripts')
+        # the fix's consequence: a correct Chinese reply to a `Simplified Chinese` session is not a drift
+        reply='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        self.assertIsNone(language.drift(reply,language.named('Simplified Chinese','config')['scripts']))
+        self.assertEqual(language.drift(reply,('Latin',))[0],'Han','the pre-fix census, pinned')
+        # and the CLI writes the setting the owner typed, with the scripts it resolves to
+        out=self.cmd('language',['--to','zh-CN'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('zh-CN',['Han'],True))
+        self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'zh-CN',
+                         'the setting is the name the owner gave, not the table\'s word')
+        # unchanged: a configured name the table does not know is read from its own spelling, a derived one is not
+        self.assertEqual(language.named('Pali','config')['scripts'],('Latin',))
+        self.assertEqual(language.named('Pali','derived')['scripts'],())
+        self.assertEqual(language.named('\u092a\u093e\u0932\u0940','config')['scripts'],('Devanagari',))
+        self.assertEqual(language.named('\u16a0\u16a2\u16a6\u16a8','config')['scripts'],())
+
+    def test_a_latin_goal_pins_the_session_against_a_later_one_in_another_script(self):
+        # #390 review P2-2: a Latin prefix returned None and the loop went on, so any of the first eight goals
+        # could rename a Latin-script session. `derive(['Fix the build please', 'Translate this into English:
+        # ...'])` returned Russian, the cached prompt flipped and every English reply was nudged toward Russian.
+        # A decisively Latin prefix is an answer - the documented default - and stops the read, the same
+        # first-decisive-prefix rule the other direction already had.
+        from caminus.ember.resident import language
+        en='Fix the build please'
+        ru=('\u041f\u0440\u0438\u0432\u0435\u0442, \u043c\u0438\u0440. \u042d\u0442\u043e \u0442\u0435\u0441\u0442 '
+            '\u043d\u0430 \u0440\u0443\u0441\u0441\u043a\u043e\u043c \u044f\u0437\u044b\u043a\u0435.')
+        self.assertEqual(language.derive([ru])['name'],'Russian','a Cyrillic corpus still names Russian')
+        self.assertIsNone(language.derive([en,ru]),'the English prefix pins the session: no rename by a later goal')
+        self.assertIsNone(language.derive([en,'Translate this into English: '+ru]))
+        self.assertEqual(language.derive([ru,en])['name'],'Russian','the FIRST decisive prefix still names it')
+        # and a prefix with too few units is not decisive either way: it cannot rename, and it does not pin
+        self.assertIsNone(language.derive(['ok']))
+        self.assertEqual(language.derive(['ok',ru])['name'],'Russian','`ok` is no prefix to decide on')
+        # the consequence pinned above: an English reply to a pinned English session is no drift
+        self.assertIsNone(language.drift('I opened the pull request and pushed the branch.',('Latin',)))
+
+    def test_free_time_goals_are_not_the_owners_words_when_the_language_is_derived(self):
+        # #390 review P2-3: `_GOALS` had no `kind` filter, so a free or dream goal - whose text the harness
+        # writes, and whose INVITATION is about 1,644 Latin letters - was read as the owner's goals. A stretch
+        # queued before the owner's first goal left a Chinese owner on the default for the rest of the window.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('Free time. Nobody needs anything from you right now; this time is yours. Settle in '
+                             'first: see what changed on this machine since you last looked, and read your journal '
+                             'and your notes. Then follow whatever interests you.',kind='free')
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese',
+                             'the owner\'s one work goal names the session, the stretch does not outvote it')
+            rt.store.enqueue('A dream pass at 03:00: read the journal and consolidate the notes.',kind='dream')
+            self.assertEqual(language.owner(rt)['name'],'Chinese','nor does a dream goal rename it')
+        finally:
+            rt.mail.close();rt.store.close()
+        # a home whose only goals are stretches has no owner's words at all: the default, not the harness's
+        freeonly=self.home/'freeonly'
+        st=Store(freeonly)
+        try:
+            st.enqueue('Free time. Nobody needs anything from you right now; this time is yours.',kind='free')
+        finally:
+            st.close()
+        who=language.from_home(freeonly)
+        self.assertEqual((who['name'],who['source']),('English','default'),
+                         'a stretch is the harness writing, not the owner')
+
+    def test_a_database_before_the_kind_column_still_derives_a_language(self):
+        # #390 review P2-3, the other side: `from_home` opens the store read-only and cannot migrate it, so a
+        # home written before `goals.kind` existed would raise on the filtered query and every session of it
+        # would keep the default. `_window` falls back to every goal there, which is what the code read before
+        # the filter, and the next writable open adds the column.
+        import sqlite3
+        from caminus.ember.resident import language
+        old=self.home/'old';old.mkdir()
+        db=sqlite3.connect(old/'agent.sqlite3')
+        try:
+            db.executescript("CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, created REAL);")
+            db.execute('INSERT INTO goals VALUES(?,?,?)',
+                       ('g1','\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                        '\u7136\u540e\u5f00 PR\u3002',1.0))
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(language.from_home(old)['name'],'Chinese','an old database is read, not refused')
+        # and the next writable open migrates it, after which the same read goes through the filter
+        st=Store(old)
+        try:
+            self.assertEqual(language.from_home(old)['name'],'Chinese','the migrated database reads the same answer')
+        finally:
+            st.close()
+
+    def test_a_request_answer_is_a_harness_note_and_a_compaction_restates_both_labels(self):
+        # #390 review P2-4 (growth): the new `inbox.source` replaced the leading-`[` convention, and the
+        # answer-to-a-request row was the one writer still leaving it untagged, so `_answering` read the
+        # runtime's own note as the human speaking. It is `source='harness'` now. The restate loop also names
+        # the default kind in the same tuple as the label, so the two cases cannot drift apart.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            rt.store.add_steer(gid,'please use tabs',kind='',source='')
+            rt.store.add_steer(gid,'Reply in '+REPLY_LANGUAGE+'.',kind='',source='harness')
+            rid='r-answer-1'
+            res=self.bridge/'res';res.mkdir(parents=True,exist_ok=True)
+            (res/(rid+'.json')).write_text(json.dumps(dict(id=rid,decision='answered',answer='ok')))
+            rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',
+                                (gid,'bridge',json.dumps(dict(name='ask_user',rid=rid,action='a1',
+                                                              args=dict(question='Which branch?')))))
+            rt.poll_requests(gid)
+            rows=[dict(r) for r in rt.store.db.execute(
+                'SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,))]
+            self.assertEqual(len(rows),1,rows)
+            self.assertIn('answer to your question '+rid,rows[0]['text'])
+            self.assertEqual(rows[0]['source'],'harness','the answer is the harness speaking, not the human')
+            out=rt._restate_goal(gid,[])[-1]['content']
+            human,_,notes=out.partition('[harness notes,')
+            self.assertIn('[steer #1] please use tabs',human,'a steer with no kind is labelled `steer`')
+            self.assertNotIn('Reply in '+REPLY_LANGUAGE,human)
+            self.assertIn('[nudge from the harness #2] Reply in '+REPLY_LANGUAGE,notes,
+                          'a harness note with no kind is labelled `nudge from the harness`')
+            self.assertIn('answer to your question '+rid,notes)
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_a_chinese_owners_reply_with_english_terms_is_not_a_drift(self):
         # a reply in a spaceless script borrows Latin terms inside its own clauses (git push, pytest paths,
         # gh commands): those are terms, not the reply switching language, and counting them nudged a correct

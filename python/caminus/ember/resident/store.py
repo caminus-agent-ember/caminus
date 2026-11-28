@@ -61,8 +61,12 @@ class Store:
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(self.home / 'agent.sqlite3', timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute('PRAGMA journal_mode=WAL')
+        # busy_timeout first: `connect(timeout=)` covers a statement that waits for a lock, but the WAL pragma is
+        # the first one that needs the database readable and writable, and with four openers of an old file at
+        # once it raised `database is locked` before the timeout was in place (measured: 1 in 160 opens; after
+        # the swap, none in 160).
         self.db.execute('PRAGMA busy_timeout=10000')
+        self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS goals(
             id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,

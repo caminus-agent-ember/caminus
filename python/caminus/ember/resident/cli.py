@@ -40,11 +40,8 @@ def _read_config(home, missing_ok):
     """
     try:
         cfg = json.loads((home / 'config.json').read_text())
-    except FileNotFoundError:
-        if missing_ok:
-            return {}
-        raise ValueError('cannot read config.json in %s: run agent init first' % home)
-    except OSError:
+    except (FileNotFoundError, OSError):
+        # missing or unreadable: the read-only ops print the defaults, the writing one says how to make a config
         if missing_ok:
             return {}
         raise ValueError('cannot read config.json in %s: run agent init first' % home)

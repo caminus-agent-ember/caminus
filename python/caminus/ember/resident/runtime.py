@@ -769,7 +769,8 @@ class Runtime:
             what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(d['name'], 'question')
             text = f"[answer to your {what} {d['rid']}] " + json.dumps(result, ensure_ascii=False)[:6000]
             with self.store.transaction():
-                self.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)', (gid, text, 'nudge'))
+                self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                      (gid, text, 'nudge', 'harness'))
                 self.store.settle_request(r['id'], 'done')
                 # by: 'timeout' when nobody answered (the owner's record says "timed out", not a human's no)
                 self.store.event('request_answered', dict(request=d['rid'], decision=result.get('decision'),
@@ -1666,30 +1667,25 @@ class Runtime:
                                            'ORDER BY id', (gid,))]
         human = [st for st in rows if (st.get('source') or '') != 'harness']
         notes = [st for st in rows if (st.get('source') or '') == 'harness']
-        kept = []
-        for st in reversed(human):                      # newest first, so a tight budget keeps the latest words
-            room = limit - used
-            if room <= 0:
-                break
-            text = st['text'][:room]
-            kept.append('[%s #%s] %s%s' % (st.get('kind') or 'steer', st['id'], text,
-                        '\n[truncated]' if len(st['text']) > len(text) else ''))
-            used += len(text)
-        if kept:
-            parts.append('[steers and nudges, restated verbatim after compaction, newest first]\n'
-                         + '\n'.join(kept))
-        kept_notes = []
-        for st in reversed(notes):
-            room = limit - used
-            if room <= 0:
-                break
-            text = st['text'][:room]
-            kept_notes.append('[%s from the harness #%s] %s%s' % (st.get('kind') or 'nudge', st['id'], text,
-                              '\n[truncated]' if len(st['text']) > len(text) else ''))
-            used += len(text)
-        if kept_notes:
-            parts.append('[harness notes, restated verbatim after compaction, newest first: these are the loop\'s '
-                         'own notes (a nudge, a gate result), not words your human said]\n' + '\n'.join(kept_notes))
+        # One budget loop for both sections, newest first in each, so a tight budget keeps the latest words:
+        # the human's own are given the budget before the harness's, and the two together never exceed `limit`.
+        for section, label, kind_default, heading in (
+                (human, '[%s #%s] %s', 'steer',
+                 '[steers and nudges, restated verbatim after compaction, newest first]\n'),
+                (notes, '[%s from the harness #%s] %s', 'nudge',
+                 '[harness notes, restated verbatim after compaction, newest first: these are the loop\'s own '
+                 'notes (a nudge, a gate result), not words your human said]\n')):
+            kept = []
+            for st in reversed(section):
+                room = limit - used
+                if room <= 0:
+                    break
+                text = st['text'][:room]
+                kept.append(label % (st.get('kind') or kind_default, st['id'], text) +
+                            ('\n[truncated]' if len(st['text']) > len(text) else ''))
+                used += len(text)
+            if kept:
+                parts.append(heading + '\n'.join(kept))
         if not parts:
             return messages
         return messages + [dict(role='user', content=self.store.stamp(gid, '\n\n'.join(parts), always=True))]
