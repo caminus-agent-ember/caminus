@@ -3130,6 +3130,9 @@ for line in sys.stdin:
         for cmd in ('tar -tf f.tar', 'env ls', 'env rm -rf d', 'awk -f prog.awk f',
                     # a group the shell would expand is a word list, not one word, and stays refused
                     'awk {a,b} f', 'awk {1..3} f', 'echo {a,b}', 'awk {print f',
+                    # and a group skipped whole must not carry what the loop refuses outside it: the shell expands
+                    # `$1` in `awk {print $1} f`, and a `$` read into the program could be `system("...")`
+                    'awk {print $1} f', 'awk {print $PATH} f', 'awk {print `id`} f', 'awk {print *} f',
                     # and nothing above widened the write side: jq has no output file, a brace group hides no flag
                     'jq . f > o', 'tar -xf f.tar', 'tar -tf f.tar --to-command=sh'):
             self.assertFalse(ro(cmd),cmd)

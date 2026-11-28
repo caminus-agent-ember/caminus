@@ -448,12 +448,19 @@ AWK_PRINT = re.compile(rf'\s*(?:/(?:[^/\\\n]|\\.)*/|(?:NR|NF)\s*(?:==|!=|<=?)\s*
                        rf'(?:\{{\s*print(?:\s+{_AWK_FIELDS})?\s*;?\s*\}})?\s*')
 
 
+# a group `_literal_brace` accepts is skipped whole by `_plain_words`, so it must not hold a character that loop
+# refuses outside quotes (a `$` expansion, a backquote, an escape, a glob / extglob, a quote)
+_BRACE_REFUSED = frozenset("$`\\*?[('\" ")
+
+
 def _literal_brace(part, i):
     """Whether the brace group at part[i] is one the shell hands over as written.
 
     Bash expands `{a,b}` and `{1..3}` and nothing else, so `{print}` reaches awk as `{print}`: refusing every `{`
     refused `awk {print} f`, a read (#382 review, P2). A group holding a comma or a `..`, and a `{` with no
-    closing brace, is expandable or unreadable here and stays refused."""
+    closing brace, is expandable or unreadable here and stays refused. So does a group the loop below would skip
+    over but that the shell still acts on: a `$` (`awk {print $1} f` expands the shell's `$1`, and a value read as
+    `{print system("...")}` runs it), a backquote, an escape, a quote, or a glob / extglob character."""
     depth, j = 0, i
     while j < len(part):
         if part[j] == '{':
@@ -462,7 +469,9 @@ def _literal_brace(part, i):
             depth -= 1
             if depth == 0:
                 group = part[i:j + 1]
-                return ',' not in group and '..' not in group
+                if ',' in group or '..' in group:
+                    return False
+                return not any(c in _BRACE_REFUSED for c in group)
         j += 1
     return False
 
