@@ -70,6 +70,23 @@ parent reads only your structured report (summary, verified, skipped, spend), so
 finish summary: say plainly what you checked and what you could not.'''
 
 
+def _whole(value, key, fix):
+    """A count a limit is measured in (steps, seconds, children): a whole number, or a refusal naming the key.
+
+    `_limit` and `_call_number` check "a finite real number", but a step or a second is a *count*, so
+    `int(0.5)` truncating to 0 and then `max(1, ...)` handing back a 1-step child was a limit silently
+    rewritten rather than refused, and config `delegate_max_steps: 2.5` was a silent 2 (#382 review, rev-muse
+    P2). A float with no fractional part (`4.0`) still reads as one, as JSON writes it."""
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError('%s is %s: it must be a whole number of %s, not a fraction (round it, or omit it)'
+                         % (key, value, fix))
+    value = int(value)
+    if value < 1:
+        raise ValueError('%s is %s: a limit of 0 is not "no limit" and does not mean the default. Set it to '
+                         'at least 1, or remove the key' % (key, value))
+    return value
+
+
 def _limit(rt, key):
     """A config limit: a missing or null key takes the default, as the dollar cap does; 0 or less is refused.
 
@@ -90,11 +107,7 @@ def _limit(rt, key):
     if not math.isfinite(value):
         raise ValueError('%s is %s: a limit must be a finite number, not something no child can reach (%s by '
                          'default). Set it above 0, or remove the key' % (key, value, default))
-    value = int(value)
-    if value < 1:
-        raise ValueError('%s is %s: a limit of 0 is not "no limit" and does not mean the default (%s). Set it to '
-                         'at least 1, or remove the key' % (key, value, default))
-    return value
+    return _whole(value, key, key.replace('delegate_max_', '').replace('_', ' '))
 
 
 def switched_on(rt):
@@ -213,19 +226,21 @@ def _caps(rt, args):
             raise ValueError('cap_usd must be more than 0 and finite: it is what the child may spend, '
                              'and 0 used to mean "uncapped". Omit it to use delegate_usd ($%s)' % cap)
         cap = min(cap, their)
-    steps = int(_limit(rt, 'delegate_max_steps'))
+    steps = _limit(rt, 'delegate_max_steps')
     if args.get('max_steps') is not None:
         their = _call_number(args, 'max_steps')
         if their <= 0:
             raise ValueError('max_steps must be at least 1: a child that may take no step cannot do anything')
-        steps = min(steps, int(their))
-    secs = int(_limit(rt, 'delegate_max_seconds'))
+        steps = min(steps, _whole(their, 'max_steps', 'steps'))
+    secs = _limit(rt, 'delegate_max_seconds')
     if args.get('max_seconds') is not None:
         their = _call_number(args, 'max_seconds')
         if their <= 0:
             raise ValueError('max_seconds must be at least 1: a child with no time cannot do anything')
-        secs = min(secs, int(their))
-    return cap, max(1, steps), max(1, secs)
+        secs = min(secs, _whole(their, 'max_seconds', 'seconds'))
+    # No `max(1, ...)`: every count above is at least 1 by refusal, and that floor is what turned a 0.5-step
+    # call into a silent 1-step child (#382 review, rev-muse P2).
+    return cap, steps, secs
 
 
 def _brain(rt, args):
@@ -345,7 +360,7 @@ def start(rt, parent, args, prepared=None):
     its own, and a nested loop inside the write transaction would deadlock on BEGIN.) `prepared` is prepare()'s
     result, which the runtime resolves before BEGIN (#382 review)."""
     p = prepared or prepare(rt, args)
-    limit = int(_limit(rt, 'delegate_max_children'))
+    limit = _limit(rt, 'delegate_max_children')
     used = rt.store.db.execute("SELECT count(*) FROM delegates WHERE parent=? AND outcome=''",
                                (parent,)).fetchone()[0]
     if used >= limit:

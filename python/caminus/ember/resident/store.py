@@ -353,7 +353,13 @@ class Store:
         `ORDER BY outcome='' DESC, started DESC LIMIT 20` sorted it last - a NULL is smallest in SQLite - and twenty
         finished children of a long-lived session crowded every running one out of the window: the panel said "no
         children running" while one ran (#382 review, rev-glm P2). Both spellings of open count, and the finished
-        side stays bounded at 20."""
+        side stays bounded at 20.
+
+        The open side is deliberately unbounded, and what bounds it is `delegate_max_children`: `start()` refuses
+        a new child past that count of running rows, and `sweep()`/`orphan()` close a row on every exit, a crash
+        included. So the open side is at most `delegate_max_children` rows (4 by default), and a LIMIT here would
+        instead re-create the bug above - a LIMIT ordered by `started` drops a *running* child, which is the one
+        row the panel must never hide (#382 review, rev-muse P2)."""
         # Two queries rather than one `open OR child IN (newest finished)`: the OR is not an index term, so a
         # long-lived store scanned every finished row to answer the running side, and the subquery could name a
         # child the outer scan had already matched (#382 review). Each side is now its own plan, the finished side

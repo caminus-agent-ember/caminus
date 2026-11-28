@@ -2811,6 +2811,35 @@ for line in sys.stdin:
             self.assertEqual(delegate._caps(rt,dict(cap_usd=0.25))[0],0.25)
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_fractional_step_or_second_cap_is_refused_not_truncated(self):
+        # `max_steps: 0.5` passed _call_number (a finite real number, not a bool), then int(0.5) was 0,
+        # min(12, 0) was 0, and `max(1, ...)` handed back a 1-step child with no signal; `max_seconds: 0.5` gave
+        # a 1-second child the same way. The config side truncated too: `delegate_max_steps: 2.5` was a silent 2.
+        # Steps and seconds are counts, so a fraction is refused naming the key rather than rewritten (#382 review,
+        # rev-muse P2).
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            for args,key in ((dict(max_steps=0.5),'max_steps'),(dict(max_seconds=0.5),'max_seconds'),
+                             (dict(max_steps=1.9),'max_steps'),(dict(max_seconds=59.9),'max_seconds')):
+                with self.assertRaises(ValueError) as caught:
+                    delegate._caps(rt,args)
+                self.assertIn(key,str(caught.exception),'the refusal names the key: %s'%args)
+                self.assertIn('whole',str(caught.exception),'it says the value must be a whole number')
+            for key in ('delegate_max_steps','delegate_max_seconds','delegate_max_children'):
+                rt.config[key]=2.5
+                with self.assertRaises(ValueError) as caught:
+                    delegate._limit(rt,key)
+                self.assertIn(key,str(caught.exception),'the config refusal names the key too')
+                rt.config[key]=None
+            # a whole number still reads as one, a float with no fraction included
+            self.assertEqual(delegate._caps(rt,dict(max_steps=4.0,max_seconds=60.0))[1:],(4,60))
+            rt.config['delegate_max_seconds']=120.0
+            self.assertEqual(delegate._limit(rt,'delegate_max_seconds'),120)
+            # the floor every count lands on after the refusal is a real count, not 1 from max(1, 0)
+            self.assertEqual(delegate._caps(rt,dict(max_steps=1,max_seconds=1))[1:],(1,1))
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_cap_a_call_passes_is_a_number_or_a_refusal_naming_it(self):
         # The tool schema says number, but a model can send "0.9x" or true as plain text: float()/int() raised a
         # bare ValueError/TypeError naming nothing, where the config side already refuses with the key (#382
