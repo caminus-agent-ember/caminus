@@ -38,6 +38,33 @@ def load_suite(name_or_path):
     return s
 
 
+def digest(value):
+    """A digest of a JSON-able value, order-independent: the one a refusal may print instead of the value.
+
+    `--env` / `--config` can carry a relay key or a home path, so a message names this digest and never the values
+    (#385 review P1), and `Arm.env_sha` reads the same digest as the plan's (`plan_arm`) so the two cannot disagree
+    (#385 review, Growth).
+    """
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _sha_files(root, prefix='', h=None):
+    """Feed every file under `root` into a sha256: its relative path, byte length and bytes, in sorted order.
+
+    One loop for the two content digests this module keeps (`_tree_sha`, `suite_sha`): they differ only in what they
+    cover and what they call the path, so they pass that here rather than each keeping its own copy (#385 review,
+    Growth). `__pycache__` and `.pyc` are skipped: a run writes them itself, and a digest that changed when the tree
+    was merely imported would refuse the second run of the same code.
+    """
+    h = h or hashlib.sha256()
+    for p in sorted(x for x in Path(root).rglob('*')
+                    if x.is_file() and '__pycache__' not in x.parts and x.suffix != '.pyc'):
+        rel = prefix + p.relative_to(root).as_posix()
+        data = p.read_bytes()
+        h.update(rel.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)
+    return h
+
+
 def _tree_sha(root):
     """A content digest of a checkout's runtime tree: the files' paths and bytes, not the commit.
 
@@ -47,18 +74,9 @@ def _tree_sha(root):
     (Codex P1, #385). A digest of the bytes changes when the bytes change, whether git can see it or not.
 
     Over `<root>/python` only: that is the resident runtime an arm runs (`hosts.py` bundles the same directory), and
-    including the rest of a checkout would make the identity change for reasons a run cannot observe. `__pycache__`
-    and `.pyc` are skipped because a run writes them itself: a digest that changes when the tree is merely imported
-    would refuse the second run of the same code.
+    including the rest of a checkout would make the identity change for reasons a run cannot observe.
     """
-    h = hashlib.sha256()
-    files = sorted(p for p in Path(root).rglob('*')
-                   if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
-    for p in files:
-        rel = p.relative_to(root).as_posix()
-        data = p.read_bytes()
-        h.update(rel.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)
-    return h.hexdigest()
+    return _sha_files(root).hexdigest()
 
 
 def suite_sha(suite):
@@ -74,13 +92,8 @@ def suite_sha(suite):
     """
     d = Path(suite['dir'])
     h = hashlib.sha256(b'suite.json\0' + (d / 'suite.json').read_bytes())
-    fixture = d / 'fixture'
-    if fixture.is_dir():
-        for p in sorted(x for x in fixture.rglob('*')
-                        if x.is_file() and '__pycache__' not in x.parts and x.suffix != '.pyc'):
-            rel = p.relative_to(fixture).as_posix()
-            data = p.read_bytes()
-            h.update(b'\0fixture/' + rel.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)
+    if (d / 'fixture').is_dir():
+        _sha_files(d / 'fixture', 'fixture/', h)
     return h.hexdigest()
 
 
@@ -126,7 +139,7 @@ class Arm:
 
     def env_sha(self):
         """A digest of the env the arm runs with, order-independent: the same env has the same digest anywhere."""
-        return hashlib.sha256(json.dumps(sorted(self.env.items())).encode()).hexdigest()
+        return digest(self.env)
 
     def plan_arm(self):
         """`describe()` as `plan.json` records it: the env values become their names and a digest.
@@ -161,10 +174,20 @@ def load_arms(specs, arms_file):
     return arms
 
 
-def plan(suite, brains, arms, repeats, only=None):
+def pick_tasks(suite, only=None):
+    """The suite's tasks, narrowed to `--only`: an unknown key is refused rather than skipped.
+
+    Both the plan and the proposer's `--only` rebuild need this filter, and a copy in each could drift on which
+    spellings count as unknown (#385 review, Growth).
+    """
     tasks = [t for t in suite['tasks'] if not only or t['key'] in only]
     if only and len(tasks) != len(only):
         raise ValueError(f'unknown task in --only: {sorted(set(only) - {t["key"] for t in tasks})}')
+    return tasks
+
+
+def plan(suite, brains, arms, repeats, only=None):
+    tasks = pick_tasks(suite, only)
     runs = []
     for r in range(1, repeats + 1):
         order = arms if r % 2 else arms[::-1]

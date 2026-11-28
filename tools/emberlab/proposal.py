@@ -20,15 +20,15 @@ brains bill) is printed first, and nothing starts until `--approve-paid` for a b
 on the local host. `--dry-run` stops after the plan.
 
   python -I tools/emberlab/lab.py propose --sim-home HOME --record ID --suite basic \\
-      --brain anthropic:8091#claude-haiku-5-5 --repeats 3 --config '{"sim": false}'
+      --brain anthropic:PORT#MODEL --repeats 3 --config '{"sim": false}'
 
 The record says *what* to change and the command line says *how*, because a proposal in words is not a switch. A
 proposal about code names `--arm-checkout DIR`: `base` runs this checkout and `arm` runs DIR, so DIR should be this
 tree plus the change, and the diff between the two arms is then only that change.
 """
 from pathlib import Path
+from types import SimpleNamespace
 import fcntl
-import hashlib
 import json
 import os
 import sqlite3
@@ -45,24 +45,31 @@ import runner                   # noqa: E402
 RESIDENT = Path(runner.REPO) / 'python'
 
 
+def _config(home):
+    """The home's own `config.json` as a dict; a missing file is {}, a malformed one is a refusal."""
+    try:
+        return json.loads((Path(home) / 'config.json').read_text()) or {}
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        raise SystemExit(f'{home}/config.json is not JSON ({e}): the SIM switch cannot be read')
+
+
 def _rt(store, observer=None):
     """A runtime-shaped object for the SIM module: it needs a store, a home and the session's config, not a model.
 
-    The config is the home's own `config.json`, so the SIM switch a resident honours is the switch this command
-    honours: a home with `sim: false` refuses an observation instead of accepting one its own `/sim` would not
-    (#385 review P2). `observer` names who appends: **emberlab**, the lab's own name in `observed_by`, since the
-    resident's brain is not the one reading the runs.
+    The home's switch is carried so the SIM switch a resident honours is the switch this command honours: a home
+    with `sim: false` refuses an observation instead of accepting one its own `/sim` would not (#385 review P2).
+    `observer` names who appends: **emberlab**, the lab's own name in `observed_by`, since the resident's brain is
+    not the one reading the runs. The config handed to the SIM module is built from `sim` alone when observing:
+    `sim.brain` reads `provider`/`provider_kind`/`effort` from it, and the home's own brain belongs elsewhere in
+    the record (`brain`), not in who observed it (#385 review P2).
     """
-    cfg = {}
-    try:
-        cfg = json.loads((store.home / 'config.json').read_text()) or {}
-    except FileNotFoundError:
-        pass
-    except ValueError as e:
-        raise SystemExit(f'{store.home}/config.json is not JSON ({e}): the SIM switch cannot be read')
+    home = store.home
+    cfg = _config(home)
     if observer:
-        cfg = dict(cfg, model=observer, provider='')
-    return type('RT', (), {'store': store, 'home': store.home, 'config': cfg})()
+        cfg = dict(provider='emberlab', model=observer, sim=cfg.get('sim', True))
+    return SimpleNamespace(store=store, home=home, config=cfg)
 
 
 class _Read:
@@ -216,44 +223,66 @@ def arms_spec(arms, plan=None):
                 plan=None if plan is None else {k: plan.get(k) for k in PLAN_KEYS})
 
 
-def _arms_of(spec):
-    """The arms map of a folder spec: `{"arms": ..., "plan": ...}` from `arms_spec`, or a bare map (an older one)."""
-    if isinstance(spec, dict) and isinstance(spec.get('arms'), dict):
-        return spec['arms']
-    return spec if isinstance(spec, dict) else {}
+def _is_spec(v):
+    """Whether `v` is the shape `arms_spec` writes: `{"arms": {name: {...}}, "plan": {...}}`, or `null` plan.
+
+    `arms_spec(arms)` with no plan writes `"plan": null` (a folder claimed from arms alone), so a bare `dict` check
+    would refuse a file this command wrote itself.
+    """
+    return (isinstance(v, dict) and isinstance(v.get('arms'), dict)
+            and (v.get('plan') is None or isinstance(v.get('plan'), dict))
+            and all(isinstance(x, dict) for x in v['arms'].values()))
+
+
+def folder_spec(arms_file, reading='read'):
+    """`arms_file` as an `arms_spec`, or a SystemExit naming the file when it is not one.
+
+    Everything that reads a folder's identity (`claim_folder`, `arms_drift`) goes through this: a bare arm map, a
+    half-written file or a sheet of something else is refused with the path, instead of reaching `arms_mismatch`
+    and failing on a missing key. `reading` fills the message without a third copy of the sentence (#385 review).
+    """
+    try:
+        value = json.loads(Path(arms_file).read_text())
+    except OSError as e:
+        raise SystemExit(f'the folder record {arms_file} cannot be {reading} ({type(e).__name__}: {e})')
+    except ValueError as e:
+        raise SystemExit(f'{arms_file} is not JSON and was not written by this command ({e}): use a fresh --out '
+                         f'(or fix or remove the file)')
+    if not _is_spec(value):
+        raise SystemExit(f'{arms_file} is not an arms.json this command wrote (it needs an arms map and its plan): '
+                         f'use a fresh --out (or fix or remove the file)')
+    return value
 
 
 def arms_mismatch(prior, spec):
-    """Why the runs already in a folder are not this experiment's, or '' when they are."""
-    pa, sa = _arms_of(prior), _arms_of(spec)
+    """Why the runs already in a folder are not this experiment's, or '' when they are.
+
+    Both sides are an `arms_spec`: `{"arms": {...}, "plan": {...}}`, which `claim_folder` has already checked the
+    folder's file for. `config` and `env` differ by digest, never by value: `--env` carries a relay key or a home
+    path, and this refusal is printed and read by the owner (#385 review P1).
+    """
+    pa, sa = prior['arms'], spec['arms']
     for name in sorted(set(pa) | set(sa)):
         if not isinstance(pa.get(name), dict) or name not in sa:
-            return f'arm {name}: the folder holds {pa.get(name)!r}'
+            return (f'arm {name}: the folder holds {runner.digest(pa.get(name))[:12] if pa.get(name) is not None else "nothing"}, '
+                    f'this run adds it')
         for k in ARM_KEYS:
-            if pa[name].get(k) != sa[name].get(k):
-                return f'arm {name}: {k} was {pa[name].get(k)!r}, this run is {sa[name].get(k)!r}'
-    sp = spec.get('plan') if isinstance(spec, dict) else None
-    if sp is not None:
-        pp = prior.get('plan') if isinstance(prior, dict) else None
-        if not isinstance(pp, dict):
-            return 'the folder does not record the plan it runs (an older arms.json)'
-        for k in PLAN_KEYS:
-            if pp.get(k) != sp.get(k):
-                return f'plan: {k} was {pp.get(k)!r}, this run is {sp.get(k)!r}'
+            was, now = pa[name].get(k), sa[name].get(k)
+            if was == now:
+                continue
+            if k in ARM_CONTENT:
+                return (f'arm {name}: {k} was {runner.digest(was or {})[:12]}, this run is '
+                        f'{runner.digest(now or {})[:12]}')
+            return f'arm {name}: {k} was {was!r}, this run is {now!r}'
+    pp, sp = prior['plan'] or {}, spec['plan'] or {}
+    for k in PLAN_KEYS:
+        if pp.get(k) != sp.get(k):
+            return f'plan: {k} was {pp.get(k)!r}, this run is {sp.get(k)!r}'
     return ''
 
 
 ARM_CONTENT = ('config', 'env')
 RUN_OWNS = ('arms', 'out')       # the run fields `cmd_propose` computes; see cmd_propose
-
-
-def _digest(value):
-    """A short, order-independent digest of an arm's config or env: what a refusal may print about them.
-
-    `--env` carries a relay key or a home path (see `Arm.plan_arm`), so a message names the digest and never the
-    values: the owner still sees which of the two moved, and the folder's log does not repeat the secret.
-    """
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def arms_drift(arms, spec, arms_file=None):
@@ -272,11 +301,13 @@ def arms_drift(arms, spec, arms_file=None):
     a pass: the identity cannot be confirmed from an absent record. Values are compared whole, and a refusal prints
     digests, never the env's values (#385 review P1).
     """
-    recorded = _arms_of(spec)
+    recorded = spec['arms']
     live = recorded
     if arms_file is not None:
         try:
-            live = _arms_of(json.loads(Path(arms_file).read_text()))
+            live = folder_spec(arms_file, 'read back')['arms']
+        except SystemExit as e:
+            return str(e)
         except (OSError, ValueError) as e:
             return f'the folder record {arms_file} cannot be read back ({type(e).__name__}: {e})'
     for arm in arms:
@@ -295,8 +326,8 @@ def arms_drift(arms, spec, arms_file=None):
             now_v = said.get(k) if said is not None else getattr(arm, k)
             if (now_v or {}) != (was.get(k) or {}):
                 where = f'{arms_file}' if said is not None else 'the arms this command holds'
-                return (f'arm {arm.name}: {k} was {_digest(was.get(k) or {})} when the folder was claimed and is '
-                        f'{_digest(now_v or {})} now ({where})')
+                return (f'arm {arm.name}: {k} was {runner.digest(was.get(k) or {})[:12]} when the folder was '
+                        f'claimed and is {runner.digest(now_v or {})[:12]} now ({where})')
     return ''
 
 
@@ -326,6 +357,28 @@ def provenance_refusal(out, arms_file):
             'not wanted)')
 
 
+def _write_spec(path, spec, exclusive=False):
+    """Write `spec` to `path` as `0600` JSON, or raise the `OSError` that stopped it.
+
+    One writer for both the temporary and the fallback create. `O_CREAT`'s mode is filtered by the umask, so the
+    `fchmod` is what makes the file `0600`; the data is fsynced so the fallback's name never holds a partial write
+    after a crash. `exclusive` makes the create `O_EXCL`: the fallback's job is to learn whether another command
+    made the name first (`FileExistsError`), not to overwrite it.
+    """
+    flags = os.O_CREAT | os.O_WRONLY | (os.O_EXCL if exclusive else os.O_TRUNC)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            fd = -1
+            f.write(json.dumps(spec, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def claim_folder(arms_file, spec):
     """Make `arms_file` this experiment's, or say why the folder already holds another.
 
@@ -343,9 +396,18 @@ def claim_folder(arms_file, spec):
     an exclusive create of the name and the whole spec written inside it: refusing there would make `propose`
     unusable in those folders, and the only cost is that a loser of a concurrent race can see the file before it is
     whole. A create that fails for any other reason is a refusal naming both errors, not a traceback (#385 review P2).
+
+    The file is `0600` from the moment it has a name: it repeats each arm's `env`, which is how an arm gets a relay
+    key, and a `0644` file let every other account on the machine read it (#385 review P1). `_write_spec` sets the
+    mode before it writes a byte, and the hard link keeps it.
     """
     tmp = arms_file.with_name('.%s.%d.tmp' % (arms_file.name, os.getpid()))
-    tmp.write_text(json.dumps(spec, indent=1))
+    try:
+        _write_spec(tmp, spec)
+    except OSError as e:
+        # a folder this account cannot write in at all (read-only, no permission) is a refusal naming it, not a
+        # traceback after the plan printed (#385 review P2)
+        return f'{arms_file} cannot be written ({type(e).__name__}: {e}): use a fresh --out on a folder you can write'
     try:
         os.link(str(tmp), str(arms_file))
         return ''
@@ -353,41 +415,30 @@ def claim_folder(arms_file, spec):
         pass
     except OSError as e:
         try:
-            fd = os.open(str(arms_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            _write_spec(arms_file, spec, exclusive=True)
         except FileExistsError:
             pass
         except OSError as e2:
             return (f'{arms_file} cannot be created exclusively (hard link: {e}; create: {e2}): use a fresh --out '
                     'on a local filesystem')
         else:
-            with os.fdopen(fd, 'w') as f:
-                f.write(json.dumps(spec, indent=1))
-                f.flush()
-                os.fsync(f.fileno())
             return ''
     finally:
         try:
             tmp.unlink()
         except FileNotFoundError:
             pass
-    try:
-        prior = json.loads(arms_file.read_text())
-    except ValueError:
-        # this command writes the file whole or not at all, so a file that is not JSON was made by something else.
-        # One race is ours, though: on a filesystem without hard links the fallback creates the name first and
-        # writes the spec into it, and a loser of that race can read the name while it is still empty. Give the
-        # winner a moment before saying the file is not ours (#385 review P2).
-        for _ in range(8):
+    # this command writes the file whole or not at all, so a file that is not JSON was made by something else.
+    # One race is ours, though: on a filesystem without hard links the fallback creates the name first and
+    # writes the spec into it, and a loser of that race can read the name while it is still empty. Give the
+    # winner a moment before saying the file is not ours (#385 review P2).
+    for _ in range(8):
+        try:
+            return arms_mismatch(folder_spec(arms_file), spec)
+        except SystemExit as e:
+            why = str(e)
             time.sleep(0.05)
-            try:
-                prior = json.loads(arms_file.read_text())
-                break
-            except (OSError, ValueError):
-                continue
-        else:
-            return (f'{arms_file} is not JSON and was not written by this command: use a fresh --out (or fix or '
-                    'remove the file)')
-    return arms_mismatch(prior, spec)
+    return why
 
 
 def claim_lock(arms_file):
@@ -581,9 +632,10 @@ def cmd_propose(a, run, run_defaults=None):
         raise SystemExit(str(e))
     out = Path(a.out).expanduser().resolve() if a.out else home / 'emberlab' / 'sim-ab' / a.record
     only = [k for k in (a.only or '').split(',') if k]
-    tasks = [t for t in suite['tasks'] if not only or t['key'] in only]
-    if only and len(tasks) != len(only):
-        raise SystemExit(f'unknown task in --only: {sorted(set(only) - {t["key"] for t in tasks})}')
+    try:
+        tasks = runner.pick_tasks(suite, only or None)
+    except ValueError as e:
+        raise SystemExit(str(e))
     approvals = approvals_granted(a)
     # one read of the suite's bytes, used for the printed plan and for the folder's identity: hashing twice could
     # name a digest the printed plan does not show if the suite changed in between (it is the identity, not a label)
@@ -594,10 +646,21 @@ def cmd_propose(a, run, run_defaults=None):
                         approvals=approvals, suite_digest=suite_digest)
     print(plan_text, flush=True)
     missing = approval_missing(a, brains)
+    # a dry run's whole promise is the plan: it creates nothing and starts nothing, so a missing approval is a line
+    # about what a real run would need, not the command's exit status (#385 review P2)
+    if a.dry_run:
+        if missing:
+            print('dry run: a real run also needs ' + '; '.join(missing), flush=True)
+        return 0
     if missing:
         raise SystemExit('not started: ' + '; '.join(missing))
-    if a.dry_run:
-        return 0
+    # the switch a resident honours, read before the first run and before the folder is even made: a home with
+    # `sim: false` printed the plan and then refused only at `write_observation`, after every arm had run and been
+    # billed for nothing (#385 review P2)
+    if not _config(home).get('sim', True):
+        raise SystemExit(f'{home}/config.json has sim false: the runs would be billed and the observation then '
+                         'refused, so the record would never close (turn the switch on with `caminus ember agent '
+                         'sim --on`, or use a home that observes); nothing was run')
     out.mkdir(parents=True, exist_ok=True)
     arms_file = out / 'arms.json'
     foreign = provenance_refusal(out, arms_file)

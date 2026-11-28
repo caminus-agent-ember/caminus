@@ -282,6 +282,12 @@ check(p.returncode == 0 and f"proposal {r1['id']}" in p.stdout and 'runs: 6' in 
       f'propose: --dry-run prints the plan (2 arms x 3 repeats), the host and the timeout, and creates nothing '
       f'({p.returncode}; {p.stdout[-300:]})')
 p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'anthropic:8091#claude-haiku-5-5',
+        '--config', '{"sim": false}', '--out', str(po), '--dry-run')
+check(p.returncode == 0 and 'a real run also needs' in p.stdout and '--approve-paid' in p.stdout
+      and f"proposal {r1['id']}" in p.stdout and not po.exists(),
+      f'propose: a dry run prints the plan and names what a real run would need, without failing or creating '
+      f'anything ({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'anthropic:8091#claude-haiku-5-5',
         '--config', '{"sim": false}', '--out', str(po))
 check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not po.exists(),
       f'propose: a brain billed through the relay does not run without --approve-paid ({p.returncode}; '
@@ -694,6 +700,27 @@ except SystemExit as e:
     err_off = str(e)
 check('SIM log is off' in err_off and proposal.load_record(off, roff['id'])['status'] == 'proposed',
       f'propose: a home with sim=false refuses the observation, as its own /sim would ({err_off[:160]!r})')
+# the switch is read before the first run, not after every arm has been billed and the observation then refused: the
+# command refuses with nothing run and no folder made (#385 review P2)
+off_out = S / 'propose-sim-off'
+p = lab('propose', '--sim-home', str(off), '--record', roff['id'], '--brain', 'scripted:solve',
+        '--env', '{"A": "1"}', '--only', 'read', '--out', str(off_out))
+check(p.returncode != 0 and 'sim false' in (p.stderr + p.stdout) and 'nothing was run' in (p.stderr + p.stdout)
+      and not off_out.exists() and proposal.load_record(off, roff['id'])['status'] == 'proposed',
+      f'propose: a home with sim=false refuses before the runs and creates no folder ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+# `observed_by` is the emberlab observer and nothing of the home's own brain: `sim.brain` reads provider_kind/effort
+# from the config it is handed, so a home configured for anthropic at high marked the lab's observation as that
+# brain's (#385 review P2)
+who = S / 'sim-who'
+sim, store, rt = proposal._open(who)
+rwho = sim.record(rt, 'g-propose', dict(change='c', predicted='p', status='proposed'))
+store.close()
+(who / 'config.json').write_text(json.dumps({'provider_kind': 'anthropic', 'model': 'claude-haiku-5-5',
+                                             'effort': 'high'}))
+closed_who = proposal.write_observation(who, rwho['id'], 'the lab measured it')
+check(closed_who['observed_by'] == {'provider': 'emberlab', 'model': 'emberlab', 'effort': ''},
+      f"propose: the observation's observer is emberlab alone, not the home's brain ({closed_who['observed_by']!r})")
 # a store that cannot be read (not a database, a lock held past the busy timeout) is a refusal like every other in this
 # module, not a traceback: `sim._get` catches OperationalError on its first query and falls back to `_load`, which
 # re-runs it unguarded, so a locked store escaped from `load_record` as a sqlite3 traceback (#385 review P2)
@@ -740,6 +767,10 @@ spec_a = dict(arms={'base': dict(checkout='a', commit='1', dirty=False, config={
 spec_b = json.loads(json.dumps(spec_a))
 spec_b['arms']['arm']['commit'] = '3'
 why = proposal.claim_folder(cf / 'arms.json', spec_a)
+# the file repeats each arm's env (an `--env` is how an arm gets a relay key), so it is 0600 from the moment it has a
+# name: a 0644 file let every other account on the machine read it (#385 review P1)
+check(oct((cf / 'arms.json').stat().st_mode & 0o777) == '0o600',
+      f'propose: arms.json holds env values and is written 0600 ({oct((cf / "arms.json").stat().st_mode & 0o777)})')
 (cf / 'arms.json').write_text(json.dumps(spec_a, indent=2))     # as another writer would have left it
 first = (cf / 'arms.json').read_text()
 why2 = proposal.claim_folder(cf / 'arms.json', spec_b)
@@ -777,14 +808,34 @@ check(why5 == '' and why6 and 'commit' in why6 and json.loads(nolink.read_text()
       and not list(cf.glob('.nolink.json.*.tmp')),
       f'propose: an unsupported hard link falls back to an exclusive create, then compares ({why5!r}, {why6!r})')
 os.link = _raise(OSError(13, 'Permission denied'))
-os.open = _raise(OSError(30, 'Read-only file system'))
+
+
+def _deny(target):
+    """`os.open` that refuses one path like a read-only filesystem, and passes every other call through."""
+    def opener(path, *a, **k):
+        if str(path) == str(target):
+            raise OSError(30, 'Read-only file system')
+        return real_open(path, *a, **k)
+    return opener
+
+
+os.open = _deny(cf / 'nope.json')
 try:
     why7 = proposal.claim_folder(cf / 'nope.json', spec_a)
 finally:
     os.link, os.open = real_link, real_open
-check(why7 and 'cannot be created exclusively' in why7 and not (cf / 'nope.json').exists(),
-      f'propose: a folder that holds neither a hard link nor an exclusive create is refused, not a traceback '
+check(why7 and 'cannot be created exclusively' in why7 and 'hard link' in why7 and 'nope.json' in why7,
+      f'propose: a folder that holds neither a hard link nor an exclusive create is refused, naming both errors '
       f'({why7!r})')
+# a folder this account cannot write in at all refuses before the hard link is even tried: the temporary cannot be
+# made, and that is the error to name (a traceback after the plan printed was the bug, #385 review P2)
+os.open = _raise(OSError(30, 'Read-only file system'))
+try:
+    why7b = proposal.claim_folder(cf / 'ro.json', spec_a)
+finally:
+    os.open = real_open
+check(why7b and 'cannot be written' in why7b and 'Read-only file system' in why7b and not (cf / 'ro.json').exists(),
+      f'propose: a read-only folder is refused with its own error, not a traceback ({why7b!r})')
 # two identical `propose` commands into one --out both ran every id: the second claim compared equal, and each run's
 # host.fresh rmtreed the folder the other command's same-id run was using, so the owner was billed twice for one
 # experiment. The folder's identity file now carries an exclusive lock from the claim until the observation (#385
@@ -977,6 +1028,15 @@ check(sp['plan']['approvals'] == ['--unsafe-local']
       and proposal.arms_mismatch(old, dict(sp, plan=dict(sp['plan'], approvals=None))) == '',
       f'propose: another approval is another experiment, and a folder from before approvals resumes a run that '
       f'grants none ({sp["plan"]}; {proposal.arms_mismatch(old, sp)!r})')
+# a claim-time mismatch of config/env is printed as two digests, never the values: `--env` is how an arm gets a relay
+# key, so the refusal the owner reads (and a terminal scrollback) must not repeat it (#385 review P1)
+_d1 = proposal.arms_spec([argparse.Namespace(name='arm', describe=lambda: dict(spec_a['arms']['arm'], env={'SIM_TOKEN': 's3cret-value'}))])
+_d2 = proposal.arms_spec([argparse.Namespace(name='arm', describe=lambda: dict(spec_a['arms']['arm'], env={'SIM_TOKEN': 'other'}))])
+_dm = proposal.arms_mismatch(_d1, _d2)
+check('s3cret-value' not in _dm and 'other' not in _dm and _dm.count('env was') == 1
+      and runner.digest({'SIM_TOKEN': 's3cret-value'})[:12] in _dm
+      and runner.digest({'SIM_TOKEN': 'other'})[:12] in _dm,
+      f'propose: an env mismatch names two digests, not the env values ({_dm[:200]!r})')
 # `observed_text` runs after every arm has been paid for: a cell without median steps is rendered, not a KeyError
 # that leaves the record open, and a number the rows do not carry is not invented (#385 review P2)
 txt = proposal.observed_text(dict(verdict='no difference', errored=[], brains=[

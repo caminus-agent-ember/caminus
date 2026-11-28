@@ -183,7 +183,7 @@ turns one into an experiment and closes it with what the runs showed:
 
 ```sh
 python -I tools/emberlab/lab.py propose --sim-home HOME --record ID \
-  --suite basic --brain anthropic:8091#claude-haiku-5-5 --config '{"sim": false}' --repeats 3 --out DIR
+  --suite basic --brain anthropic:PORT#MODEL --config '{"sim": false}' --repeats 3 --out DIR
 ```
 
 - **Two arms, one difference.** `base` runs the tree as it runs now and `arm` runs it with the proposal applied
