@@ -511,9 +511,12 @@ def owner(rt):
 
     `derive` is a pure function of the goal window and the window is created order, so this answer cannot drift
     between a turn, the CLI (`from_home`) and a restart; the cache below is an optimisation, not a second
-    opinion, and is keyed by the window's own goal ids, not its size, so a short first goal does not pin the
-    session before one names it and a goal deleted and another added keeps the cache honest (review P2: a count
-    key served a language derived from a window that no longer exists).
+    opinion, and is keyed by the window's own goal ids and their texts, not its size, so a short first goal does
+    not pin the session before one names it and a goal deleted and another added keeps the cache honest (review
+    P2: a count key served a language derived from a window that no longer exists). The texts are in the key
+    because an id is not the whole input: a goal edited in place keeps its id, and an id-only key would serve
+    the derivation of the text that is gone (review P2). No CLI path edits a prompt in place today, so this is
+    a guard on the cache's premise rather than a live bug.
     Neither cache lives in config: the setting is `--to`, and a derived name that were written there would be
     a pin `--auto` could not drop.
     """
@@ -522,7 +525,7 @@ def owner(rt):
         return named(name, 'config')
     try:
         rows = _window(rt.store.db)
-        key = tuple(r['id'] for r in rows)
+        key = tuple((r['id'], r['prompt']) for r in rows)
     except sqlite3.Error:
         return named(DEFAULT, 'default')            # a store error is not an answer to cache
     cache = getattr(rt, '_language_owner', None)

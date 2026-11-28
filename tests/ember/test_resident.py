@@ -3900,6 +3900,27 @@ for line in sys.stdin:
         finally:
             rt.mail.close();rt.store.close()
 
+    def test_an_edited_goal_text_is_not_served_from_the_cache(self):
+        # review P2: the cache was keyed by goal ids alone, so an in-place edit of a goal's prompt kept its id and
+        # the session went on answering with the derivation of the text that was gone. No CLI path edits a prompt
+        # in place today, so this pins the cache's premise rather than a live bug: the key is the ids AND their
+        # texts, so the next call after an edit re-derives.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                                 '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese','the goal names Chinese')
+            key,cached=getattr(rt,'_language_owner')
+            self.assertIn(gid,[k[0] for k in key],'the window key names the goal id')
+            rt.store.db.execute('UPDATE goals SET prompt=? WHERE id=?',
+                                ('Fix the failing push step, then open a PR. ' * 4,gid))
+            self.assertEqual(language.owner(rt)['name'],'English',
+                             'a text edited in place re-derives instead of serving the cache')
+            self.assertNotEqual(getattr(rt,'_language_owner'),(key,cached),'the edited window is a new key')
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_the_language_op_uses_the_config_it_wrote_instead_of_reading_it_again(self):
         # review P2: `agent language --to NAME` wrote config.json and then called `from_home(home)`, which read
         # the file again - a second writer in between would be reported as the name this op just set. The op now
