@@ -600,6 +600,26 @@ afile.unlink()
 msg = proposal.arms_drift(farms, fspec, arms_file=afile)
 check('cannot be read back' in msg,
       f'propose: an arms.json gone during the runs refuses instead of passing the checkout check ({msg[:160]})')
+# `dirty` is part of the claimed identity (`ARM_KEYS`), and `chmod +x` changes what runs without changing a byte, so
+# neither could be left out of the re-read: a tree made executable mid-run is not the bytes the rows name (#385
+# review P2)
+dco = S / 'drift-mode'
+(dco / 'python/caminus/ember/resident').mkdir(parents=True, exist_ok=True)
+script = dco / 'python/caminus/ember/resident/cli.py'
+script.write_text('print(1)\n')
+darms = proposal.arms_from_proposal(dict(env={'A': '1'}), str(dco), str(dco))
+dspec = proposal.arms_spec(darms)
+check(proposal.arms_drift(darms, dspec) == '', 'propose: an arm that did not move is not drift')
+script.chmod(0o755)
+msg = proposal.arms_drift(darms, dspec)
+check('tree_sha' in msg,
+      f'propose: chmod +x an arm script during the runs is drift, though no byte changed ({msg[:160]})')
+script.chmod(0o644)
+dirty_spec = json.loads(json.dumps(dspec))
+dirty_spec['arms']['arm']['dirty'] = not dirty_spec['arms']['arm']['dirty']
+msg = proposal.arms_drift(darms, dirty_spec)
+check('dirty' in msg,
+      f'propose: a dirty flag that no longer matches the folder is drift, as it is part of ARM_KEYS ({msg[:160]})')
 # on a filesystem without hard links the create fallback makes the name and fills it after, so a loser of that
 # race can read an empty file: the read is retried, so a whole spec that lands within the window compares as
 # usual instead of a refusal saying 'is not JSON' (#385 review P2)
@@ -721,6 +741,17 @@ store.close()
 closed_who = proposal.write_observation(who, rwho['id'], 'the lab measured it')
 check(closed_who['observed_by'] == {'provider': 'emberlab', 'model': 'emberlab', 'effort': ''},
       f"propose: the observation's observer is emberlab alone, not the home's brain ({closed_who['observed_by']!r})")
+# `--out` naming an existing regular file is a refusal like every other one in this command, not a traceback after the
+# plan printed (#385 review P2)
+afile_out = S / 'out-is-a-file'
+afile_out.write_text('not a folder\n')
+r_afile = sim_record(ph, status='proposed')
+p = lab('propose', '--sim-home', str(ph), '--record', r_afile['id'], '--brain', 'scripted:solve',
+        '--env', '{"A": "1"}', '--only', 'read', '--out', str(afile_out))
+check(p.returncode != 0 and 'cannot be made a folder' in (p.stderr + p.stdout)
+      and 'Traceback' not in (p.stderr + p.stdout) and afile_out.read_text() == 'not a folder\n',
+      f'propose: an --out that is a regular file is refused, not a traceback ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-200:]})')
 # a store that cannot be read (not a database, a lock held past the busy timeout) is a refusal like every other in this
 # module, not a traceback: `sim._get` catches OperationalError on its first query and falls back to `_load`, which
 # re-runs it unguarded, so a locked store escaped from `load_record` as a sqlite3 traceback (#385 review P2)

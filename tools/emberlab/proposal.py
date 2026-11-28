@@ -313,7 +313,10 @@ def arms_drift(arms, spec, arms_file=None):
     for arm in arms:
         was = recorded.get(arm.name) if isinstance(recorded.get(arm.name), dict) else {}
         now = runner.checkout_state(arm.checkout)
-        for k in ('commit', 'tree_sha'):
+        # `dirty` is part of the claimed identity (`ARM_KEYS`), so it is compared with the same re-read: a tree that
+        # was dirty when the folder was claimed and is clean (or the reverse) now is not the tree the rows name,
+        # even when the commit and the content digest happen to agree (#385 review P2)
+        for k in ('commit', 'dirty', 'tree_sha'):
             if now[k] != was.get(k):
                 return (f'arm {arm.name}: {k} was {str(was.get(k))[:12]!r} when the folder was claimed and is '
                         f'{str(now[k])[:12]!r} now ({arm.checkout})')
@@ -661,7 +664,12 @@ def cmd_propose(a, run, run_defaults=None):
         raise SystemExit(f'{home}/config.json has sim false: the runs would be billed and the observation then '
                          'refused, so the record would never close (turn the switch on with `caminus ember agent '
                          'sim --on`, or use a home that observes); nothing was run')
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # `--out` naming an existing regular file is the common case: the mkdir raised a traceback after the plan
+        # had printed, where the rest of this command refuses with a sentence (#385 review P2)
+        raise SystemExit(f'{out} cannot be made a folder ({type(e).__name__}: {e}): use a fresh --out')
     arms_file = out / 'arms.json'
     foreign = provenance_refusal(out, arms_file)
     if foreign:

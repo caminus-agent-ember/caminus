@@ -49,19 +49,25 @@ def digest(value):
 
 
 def _sha_files(root, prefix='', h=None):
-    """Feed every file under `root` into a sha256: its relative path, byte length and bytes, in sorted order.
+    """Feed every file under `root` into a sha256: its relative path, executable bit, length and bytes, in sorted order.
 
     One loop for the two content digests this module keeps (`_tree_sha`, `suite_sha`): they differ only in what they
     cover and what they call the path, so they pass that here rather than each keeping its own copy (#385 review,
     Growth). `__pycache__` and `.pyc` are skipped: a run writes them itself, and a digest that changed when the tree
     was merely imported would refuse the second run of the same code.
+
+    The executable bit is part of the content: `chmod +x` a script and git sees a change but the bytes do not, so a
+    digest of path/length/bytes alone called the edited tree the same arm and closed the record naming the old
+    identity (#385 review P2). Only the `0111` bits, not the whole mode: those are what make a file runnable, and
+    they are the bits git itself tracks, so two checkouts of one commit agree on them.
     """
     h = h or hashlib.sha256()
     for p in sorted(x for x in Path(root).rglob('*')
                     if x.is_file() and '__pycache__' not in x.parts and x.suffix != '.pyc'):
         rel = prefix + p.relative_to(root).as_posix()
         data = p.read_bytes()
-        h.update(rel.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)
+        mode = b'x' if p.stat().st_mode & 0o111 else b'-'
+        h.update(rel.encode() + b'\0' + mode + str(len(data)).encode() + b'\0' + data)
     return h
 
 
