@@ -76,7 +76,17 @@ def _whole(value, key, fix):
     `_limit` and `_call_number` check "a finite real number", but a step or a second is a *count*, so
     `int(0.5)` truncating to 0 and then `max(1, ...)` handing back a 1-step child was a limit silently
     rewritten rather than refused, and config `delegate_max_steps: 2.5` was a silent 2 (#382 review, rev-muse
-    P2). A float with no fractional part (`4.0`) still reads as one, as JSON writes it."""
+    P2). A float with no fractional part (`4.0`) still reads as one, as JSON writes it.
+
+    A bool and a non-finite value are refused here too, not only in the callers: this is the one place a count
+    becomes an int, and `True` is 1 in Python while `nan`/`inf` would otherwise fall through the fraction check
+    with a message about rounding. Each caller's own check stays (it names the config default); this is the
+    guarantee that no path reaches a count without one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError('%s is %r: it must be a number, not %s (send a number, or omit it)'
+                         % (key, value, type(value).__name__))
+    if not math.isfinite(value):
+        raise ValueError('%s is %s: it must be a finite number (send a number, or omit it)' % (key, value))
     if isinstance(value, float) and not value.is_integer():
         raise ValueError('%s is %s: it must be a whole number of %s, not a fraction (round it, or omit it)'
                          % (key, value, fix))
