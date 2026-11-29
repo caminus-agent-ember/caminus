@@ -41,9 +41,12 @@ def from_human(source):
 # non-human writer has always used — a leading `[` (every harness note) or mail.py's peer prefix. Callers bind
 # `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
 #
-# Known limit, and why `kind` cannot narrow it: a human row written before `source` existed whose text happens
-# to start with `[` (a pasted log line, the same text submitted twice) reads as a harness note here, so up-arrow
-# will not withdraw it and a held interrupt will not lift on it. Every pre-column writer used `nudge` for both
+# Known limit, and why `kind` cannot narrow it: the leading `[` clause applies to every row, so a human row whose
+# text starts with `[` (a pasted log line, a message opening `[WIP]`, the same text submitted twice) reads as a
+# harness note here - when it was written does not matter, only its first character. Up-arrow will not withdraw
+# it and a held interrupt will not lift on it. The clause is kept for rows written before `source` existed, the
+# only rows the rule was added for; narrowing it to `source=''` would fix the new ones but not those, and every
+# pre-column writer used `nudge` for both
 # meanings — harness notes (runtime.py:732/1960/2046/2065, agenda.py:86, cli.py:1103/1158) and the human's own
 # plan-approval and submitted text (cli.py:1297) — so a kind test would move the misread, not remove it. Only
 # pre-column rows can be affected; every writer labels `source` explicitly now.
@@ -123,18 +126,20 @@ class Store:
             id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL,
             text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL DEFAULT 'nudge',
-            -- Who wrote the row: '' is the human (or a peer's message, which is data, not approval), 'harness' is
-            -- the runtime's own loop note (a gate result, a drift nudge, a truncation warning). `_answering` must
-            -- not read its own note as the human speaking: the plain-text pause resets otherwise.
+            -- Who wrote the row: '' is the human, 'harness' the runtime's own loop note (a gate result, a drift
+            -- nudge, a truncation warning), 'peer' another resident's mail (data, not approval). `_answering` must
+            -- not read its own note as the human speaking: the plain-text pause resets otherwise. A row written
+            -- before the column existed has '' and is read by its text shape (`HUMAN_ROWS`, `from_human`).
             source TEXT NOT NULL DEFAULT '');
           CREATE TABLE IF NOT EXISTS peer_deliveries(id TEXT PRIMARY KEY, goal TEXT, error TEXT);
           -- Every steer, verbatim and at goal level: compaction and the finish report must be able to
           -- quote what the human actually said, which a summarised transcript cannot.
           CREATE TABLE IF NOT EXISTS steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL,
                                             kind TEXT NOT NULL DEFAULT 'steer',
-                                            -- Who said it: '' the human (or a peer), 'harness' the runtime's own
-                                            -- note (a gate result, the language nudge). A compaction restates the
-                                            -- human's words as theirs; a harness note is labelled as one.
+                                            -- Who said it: '' the human, 'harness' the runtime's own note (a gate
+                                            -- result, the language nudge), 'peer' another resident's mail. A
+                                            -- compaction restates the human's words as theirs; anything else is
+                                            -- labelled as what it is.
                                             source TEXT NOT NULL DEFAULT '');
           -- Failures by signature, so "the same failure twice" is a fact about this call, not a mood.
           CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, goal TEXT, signature TEXT,
@@ -257,6 +262,30 @@ class Store:
         out['messages'] = json.loads(out['messages'])
         return out
 
+    def _outdated(self):
+        """Whether anything `_migrate` does is still missing: a column, a table, or the history index.
+
+        A read-only snapshot of the same PRAGMAs `_migrate` checks, taken outside any transaction on
+        purpose. The write transaction is what opening a store used to cost every caller: an
+        up-to-date store took `BEGIN IMMEDIATE` on every open, so `status`, `events`, `stream` and a
+        panel poll queued behind whatever write transaction the daemon held and then failed after
+        `busy_timeout`, and a first `history_fts` build held the lock for the whole rebuild
+        (#390 review, Opus P2). A store that is already current now opens with no write lock at all;
+        the transaction is taken only when this says something is missing, and `_migrate`'s own checks
+        (re-run inside the lock) make a second opener that raced the first a no-op."""
+        have = {r['name'] for r in self.db.execute('PRAGMA table_info(goals)')}
+        if not {'done_check', 'steer_seq', 'approach_changes', 'ledger', 'kind', 'wake_at',
+                'wake_note', 'gate', 'plan', 'plan_text', 'session', 'position'} <= have:
+            return True
+        for table, name in (('inbox', 'kind'), ('inbox', 'source'), ('steers', 'kind'), ('steers', 'source')):
+            columns = {r['name'] for r in self.db.execute('PRAGMA table_info(' + table + ')')}
+            if columns and name not in columns:
+                return True
+        columns = {r['name'] for r in self.db.execute('PRAGMA table_info(failures)')}
+        if columns and 'last_error' not in columns:
+            return True
+        return not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='history_fts'").fetchone()
+
     def _migrate(self):
         """Add columns an older database predates. CREATE TABLE IF NOT EXISTS leaves an existing goals
         table untouched, so the loop's own state has to be added explicitly.
@@ -265,7 +294,16 @@ class Store:
         check-then-act, and two processes opening the same old database at once (the CLI and a resident
         turn) both saw the column missing and both ran the ALTER, so the loser raised `duplicate column
         name` out of `Store.__init__`. `BEGIN IMMEDIATE` takes the write lock before the
-        first check, so the second opener waits and then finds the column it needs already there."""
+        first check, so the second opener waits and then finds the column it needs already there.
+
+        That lock is taken only when `_outdated` saw something missing, and it covers the schema
+        statements alone: the one-time `history_fts` backfill is one `INSERT` per event, and holding
+        the write lock across it made every concurrent opener wait `busy_timeout` and then raise
+        `database is locked` (the fts build is the largest thing a first open does) (#390 review,
+        Opus P2 and the Ember P3 on the migration's scope)."""
+        if not self._outdated():
+            return
+        fresh = False
         with self.transaction():
             have = {r['name'] for r in self.db.execute('PRAGMA table_info(goals)')}
             for name, decl in (('done_check','TEXT'), ('steer_seq','INTEGER NOT NULL DEFAULT 0'),
@@ -291,20 +329,24 @@ class Store:
             have = {r['name'] for r in self.db.execute('PRAGMA table_info(failures)')}
             if have and 'last_error' not in have:
                 self.db.execute('ALTER TABLE failures ADD COLUMN last_error TEXT')
-            # history_search: a full-text index over the events that are history. A database from before it is
-            # indexed once, here, from its events, in the same transaction as the `fresh` check.
+            # the index's own `fresh` check is read under the lock, but its BUILD is deliberately outside it
             fresh = not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='history_fts'").fetchone()
-            self.db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5('
-                            'text, goal UNINDEXED, kind UNINDEXED, seq UNINDEXED)')
-            if fresh:
-                for r in self.db.execute('SELECT seq,goal,kind,data FROM events').fetchall():
-                    try:
-                        text = history_text(r['kind'], json.loads(r['data']))
-                    except ValueError:
-                        continue
-                    if text:
-                        self.db.execute('INSERT INTO history_fts(rowid,text,goal,kind,seq) VALUES(?,?,?,?,?)',
-                                        (r['seq'], text, r['goal'], r['kind'], r['seq']))
+        # history_search: a full-text index over the events that are history. A database from before it is
+        # indexed once, here, from its events. `CREATE VIRTUAL TABLE IF NOT EXISTS` is safe outside the
+        # transaction (a second opener that lost the race finds the table there and does not build), and
+        # each INSERT autocommits, so a build over a large events table never holds the write lock that
+        # every other opener waits on (#390 review, Ember P3 on the migration's scope).
+        self.db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5('
+                        'text, goal UNINDEXED, kind UNINDEXED, seq UNINDEXED)')
+        if fresh:
+            for r in self.db.execute('SELECT seq,goal,kind,data FROM events').fetchall():
+                try:
+                    text = history_text(r['kind'], json.loads(r['data']))
+                except ValueError:
+                    continue
+                if text:
+                    self.db.execute('INSERT INTO history_fts(rowid,text,goal,kind,seq) VALUES(?,?,?,?,?)',
+                                    (r['seq'], text, r['goal'], r['kind'], r['seq']))
 
     def _label_old_rows(self, table):
         """Give the rows filed before `source` existed the label their text shape has always carried.

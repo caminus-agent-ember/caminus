@@ -768,9 +768,14 @@ class Runtime:
                 continue
             what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(d['name'], 'question')
             text = f"[answer to your {what} {d['rid']}] " + json.dumps(result, ensure_ascii=False)[:6000]
+            # An answer the owner gave is the owner speaking: filed 'harness' it was dropped from the judge's brief
+            # and restated after a compaction as "not words your human said", so "dev, not main" never reached
+            # either. `by: timeout` is the runtime withdrawing its own request (nobody answered), which stays the
+            # harness's note (#390 review, Opus P2).
+            source = 'harness' if result.get('by') == 'timeout' else ''
             with self.store.transaction():
                 self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                      (gid, text, 'nudge', 'harness'))
+                                      (gid, text, 'nudge', source))
                 self.store.settle_request(r['id'], 'done')
                 # by: 'timeout' when nobody answered (the owner's record says "timed out", not a human's no)
                 self.store.event('request_answered', dict(request=d['rid'], decision=result.get('decision'),

@@ -50,6 +50,47 @@ def config_lock(home):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def config_write(home, base, want):
+    """Write what an op changed in `config.json`, onto a read taken under `config_lock`.
+
+    The lock alone did not stop the lost update it was written for: only `agent language` took it, and every
+    other CLI op read `config.json` once, changed its own key and wrote the whole file back, so two ops that
+    both read before either wrote reverted one another — `agent sim --off` and `agent language --to Chinese`
+    run together left one of the two in the file while both reported their own op had been applied
+    (#390 review, Ember P2).
+
+    `base` is the config the op read, `want` the same dict after its own changes. Only the difference between
+    them is carried onto a read taken now under the lock, so a key another op changed in between survives:
+    this is a three-way merge with the op's own read as the base, not a wholesale overwrite. An op that
+    validates a model or asks a provider for its list still does that outside the lock (a network call under
+    it would stall every other writer), and only the short merge is serialized.
+    """
+    with config_lock(home):
+        fresh = _read_config(home, missing_ok=False)
+        merged = json.loads(json.dumps(fresh))
+        for key in base:
+            if key not in want:
+                merged.pop(key, None)          # (the op removed it)
+        for key, value in want.items():
+            if base.get(key) != value:
+                merged[key] = value            # (the op set or changed it; an untouched key keeps the fresh value)
+        if merged != fresh:
+            atomic_json(home / 'config.json', merged)
+    return merged
+
+
+def write_config_whole(home, cfg):
+    """Write a config this op built from nothing (a new home), under the same lock as every other writer.
+
+    `init` and `create` build the whole file rather than changing one key of a config they read, so there is no
+    read to merge onto; the lock is still taken so an op that settles a key on that home cannot interleave with
+    the create. A resident has no home to settle keys on before it exists, so in practice this is the only
+    writer there is.
+    """
+    with config_lock(home):
+        atomic_json(home / 'config.json', cfg)
+
+
 def _read_config(home, missing_ok):
     """`config.json` as a dict, refused the same way by every op that reads it.
 
@@ -214,6 +255,7 @@ def model_ops(a,home):
     import re as _re
     from . import catalog
     cfg=json.loads((home/'config.json').read_text())
+    base=json.loads(json.dumps(cfg))          # (what this op read: config_write merges its own changes onto a fresh read)
     if a.op=='provider':
         provs=dict(cfg.get('providers') or {})
         if a.action!='list':
@@ -228,11 +270,11 @@ def model_ops(a,home):
                 raise ValueError('no provider named '+a.provider)
             if provs:cfg['providers']=provs
             else:cfg.pop('providers',None)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         emit(dict(providers=provs),a.json);return 0
     if a.op=='models':
         if _local_effort(cfg,keep_level=True):   # (a local server that answers as Caminus is listed as `local`: catalog.providers)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         cat=catalog.load(home)
         if a.refresh or not cat.get('models'):
             cat=catalog.refresh(home,cfg,only=a.provider)
@@ -300,13 +342,13 @@ def model_ops(a,home):
             cfg['effort']=a.level_from_id
         if cfg.get('api')=='openai':
             cfg.pop('api',None)               # openai is the default transport
-        atomic_json(home/'config.json',cfg)
+        cfg=config_write(home,base,cfg)
         emit(dict(current=_current(cfg),entry=entry,note=note),a.json);return 0
     if a.op=='effort':
         # one scale on every brain (none .. max); the model runs each level as its nearest (effort.py)
         from . import effort as eff
         if _local_effort(cfg,keep_level=True):
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         line=eff.line(cfg)
         levels=list(eff.LEVELS) if line else []
         before=eff.template_line(cfg,cfg.get('effort') or eff.default_level(cfg))
@@ -320,7 +362,7 @@ def model_ops(a,home):
                 raise ValueError('effort is one of %s, or default' % ', '.join(eff.LEVELS))
             else:
                 cfg['effort']=level
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         current=cfg.get('effort') or eff.default_level(cfg)
         runs=eff.runs_as(cfg,current) if current else ''
         summary='effort %s%s' % (current or "the model's default",
@@ -730,7 +772,7 @@ def main(argv=None,stdin=None):
             from .model import Model
             Model(cfg)
             home.mkdir(mode=0o700)  # refuse existing sessions, including partial ones
-            atomic_json(home/'config.json',cfg)
+            write_config_whole(home,cfg)
             (home/'MEMORY.md').write_text('# Persistent memory\n\nKeep durable facts and links to your work here.\n')
             (home/'IDENTITY.md').write_text(f'# {a.name}\n\nYou are the resident agent whose home is this directory.\n')
             store=Store(home);store.close()
@@ -788,7 +830,7 @@ def main(argv=None,stdin=None):
             mail=Mail(cfg)
             try:mail.register(home)
             finally:mail.close()
-            atomic_json(home/'config.json',cfg)
+            write_config_whole(home,cfg)
             for name,text in (('MEMORY.md','# Persistent memory\n\nKeep durable facts and links to your work here.\n'),
                               ('IDENTITY.md',f'# {a.name}\n\nYou are the resident agent whose home is this directory.\n')):
                 p=home/name
@@ -862,6 +904,7 @@ def main(argv=None,stdin=None):
             # would overwrite whatever the file held; `_read_config` gives `agent prompt` the same refusal for
             # the same corruption, so the two ops agree about one home.
             cfg=_read_config(home,missing_ok=False)
+            base=json.loads(json.dumps(cfg))      # (what this op read: config_write merges onto a fresh read)
             if a.to is not None and a.auto:
                 # Asked first: `--to '' --auto` is a contradiction about what the command is for, and answering it
                 # with the blank-name error named the less likely mistake. Whatever the name is, both
@@ -874,16 +917,14 @@ def main(argv=None,stdin=None):
                 # blocks, a later edit to the first would read as guarding both.
                 raise ValueError('--to needs a language name; use --auto to drop the setting')
             if a.to is not None or a.auto:
-                # The lock wraps the re-read as well as the write: the config read above is only for the
-                # refusal, and a write based on it would carry every other key as it stood before another
-                # writer's change. Re-read under the lock, change the one key, write it back.
-                with config_lock(home):
-                    cfg=_read_config(home,missing_ok=False)
-                    if a.to is not None:
-                        cfg['language']=a.to.strip()
-                    else:
-                        cfg.pop('language',None)
-                    atomic_json(home/'config.json',cfg)
+                # The read above is only for the refusal. The write merges onto a fresh read taken under the
+                # lock (config_write), so a key another op settled after this read is kept instead of
+                # reverted to what it held before that op ran.
+                if a.to is not None:
+                    cfg['language']=a.to.strip()
+                else:
+                    cfg.pop('language',None)
+                cfg=config_write(home,base,cfg)
             # The config this op already read and wrote, not a second read of the file: another writer between
             # the write and a re-read would otherwise be reported as the name this op just set.
             # On a read-only call (`language`, no flags) `cfg` is the same read, so one path serves both.
@@ -924,11 +965,12 @@ def main(argv=None,stdin=None):
             from types import SimpleNamespace
             from . import sim
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             if a.on and a.off:
                 raise ValueError('use --on or --off, not both')
             if a.on or a.off:
                 cfg['sim']=bool(a.on)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             gid=store.resolve(a.goal_id) if a.goal_id else None
             rt=SimpleNamespace(store=store,home=home,config=cfg)
             try:
@@ -966,6 +1008,7 @@ def main(argv=None,stdin=None):
             from .brain import DEFAULTS as FB
             from .model import Model, price
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             fb={} if a.off else dict(cfg.get('fallback') or {})
             if not a.off:
                 for flag in ('model','endpoint','api','context','effort','api_key_env','budget_usd','down_seconds'):
@@ -979,7 +1022,7 @@ def main(argv=None,stdin=None):
                 cfg['fallback']=fb
             else:
                 cfg.pop('fallback',None)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
             state=json.loads((home/'fallback.json').read_text()) if (home/'fallback.json').exists() else {}
             import datetime
             emit(dict(fallback={**FB,**fb} if fb else None,
@@ -1009,6 +1052,7 @@ def main(argv=None,stdin=None):
         if a.op=='mcp':
             import re as _re
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             servers=dict(cfg.get('mcp') or {})
             if a.action!='list':
                 if not a.server or not _re.fullmatch(r'[A-Za-z0-9_-]{1,40}',a.server):
@@ -1030,7 +1074,7 @@ def main(argv=None,stdin=None):
                     servers[a.server]['enabled']=a.action=='on'
                 if servers:cfg['mcp']=servers
                 else:cfg.pop('mcp',None)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             # an env value can be a secret: show only its keys
             emit(dict(mcp={n:dict(command=v['command'],args=v.get('args',[]),env=sorted(v.get('env') or {}),
                                   enabled=v.get('enabled',True)) for n,v in servers.items()},
@@ -1041,6 +1085,7 @@ def main(argv=None,stdin=None):
             from .catalog import OPENCODE
             from .model import price, remember_prices
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             adv=dict(cfg.get('advisor') or {})
             if a.off:
                 adv={}
@@ -1066,7 +1111,7 @@ def main(argv=None,stdin=None):
             if adv!=(cfg.get('advisor') or {}):
                 if adv:cfg['advisor']=adv
                 else:cfg.pop('advisor',None)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             state=json.loads((home/'advisor.json').read_text()) if (home/'advisor.json').exists() else {}
             import datetime
             emit(dict(advisor={**DEFAULTS,**adv} if adv else None,
@@ -1078,6 +1123,7 @@ def main(argv=None,stdin=None):
             from .advisor import Eyes
             from . import catalog
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             eyes=cfg.get('eyes')
             if a.off:eyes=False
             elif a.auto or a.provider or a.model or a.budget_usd is not None:
@@ -1101,7 +1147,7 @@ def main(argv=None,stdin=None):
                                      '--kind KIND --endpoint RELAY-URL --relay)' % (eyes['provider'],eyes['provider']))
             if eyes is not None and eyes!=cfg.get('eyes'):
                 cfg['eyes']=eyes
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             shown=Eyes(types.SimpleNamespace(config=cfg,home=home))
             emit(dict(eyes=shown.cfg,today=shown._state().get(__import__('datetime').date.today().isoformat(),
                                                               dict(usd=0.0,calls=0))),a.json)
@@ -1109,6 +1155,7 @@ def main(argv=None,stdin=None):
         if a.op=='heartbeat':
             from .freetime import settings
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             ft=dict(cfg.get('free_time') or {}) if not isinstance(cfg.get('free_time'),bool) else dict(enabled=cfg['free_time'])
             if a.state=='recap':
                 from .freetime import recap
@@ -1147,7 +1194,8 @@ def main(argv=None,stdin=None):
                     if v<0:raise ValueError('--'+flag.replace('_','-')+' must be 0 or more')
                     ft[key]=v*scale
             if ft!=(cfg.get('free_time') or {}):
-                cfg['free_time']=ft;atomic_json(home/'config.json',cfg)
+                cfg['free_time']=ft
+                cfg=config_write(home,base,cfg)
             state=json.loads((home/'free_time.json').read_text()) if (home/'free_time.json').exists() else {}
             import datetime
             today=state.get('days',{}).get(datetime.date.today().isoformat(),{})
@@ -1292,12 +1340,14 @@ def main(argv=None,stdin=None):
             store.close()
             from . import github
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             if a.action=='link':
                 if not a.token_file:raise ValueError('link needs --token-file PATH (a file in the agent\'s account)')
                 cfg['github']=github.link(cfg,a.token_file,a.repo)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             elif a.action=='unlink':
-                cfg.pop('github',None);atomic_json(home/'config.json',cfg)
+                cfg.pop('github',None)
+                cfg=config_write(home,base,cfg)
             gh=cfg.get('github')
             emit(dict(linked=bool(gh),**({k:gh[k] for k in ('login','email','repos','token_file')} if gh else {}),
                       note='the agent\'s terminals use this account from their next command' if a.action=='link' else ''),a.json)

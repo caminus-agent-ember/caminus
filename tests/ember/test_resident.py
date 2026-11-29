@@ -3464,35 +3464,55 @@ for line in sys.stdin:
         finally:
             broken.close()
 
-    def test_a_request_answer_is_a_harness_note_and_a_compaction_restates_both_labels(self):
-        # 4 (growth): the new `inbox.source` replaced the leading-`[` convention, and the
-        # answer-to-a-request row was the one writer still leaving it untagged, so `_answering` read the
-        # runtime's own note as the human speaking. It is `source='harness'` now. The restate loop also names
-        # the default kind in the same tuple as the label, so the two cases cannot drift apart.
+    def test_a_request_answer_is_the_humans_and_an_expiry_is_the_harnesss(self):
+        # The answer-to-a-request row was filed `source='harness'` for every outcome, which was wrong for the one
+        # outcome that matters: the owner answering. `judge.evidence` dropped it from HUMAN STEERS and
+        # `_restate_goal` restated "dev, not main" under "not words your human said", so after a compaction the
+        # constraint was gone and the finish judge never saw it (#390 review, Opus P2). The owner's answer is the
+        # human speaking now (`source=''`); a request the runtime withdrew for silence (`by: timeout`) is still
+        # the loop's own note. The restate loop also names the default kind in the same tuple as the label, so the
+        # cases cannot drift apart.
         rt=Runtime(self.home)
         try:
             gid=rt.store.enqueue('Open the pull request against ember-next.')
             rt.store.add_steer(gid,'please use tabs',kind='',source='')
             rt.store.add_steer(gid,'Reply in '+REPLY_LANGUAGE+'.',kind='',source='harness')
-            rid='r-answer-1'
             res=self.bridge/'res';res.mkdir(parents=True,exist_ok=True)
-            (res/(rid+'.json')).write_text(json.dumps(dict(id=rid,decision='answered',answer='ok')))
-            rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',
-                                (gid,'bridge',json.dumps(dict(name='ask_user',rid=rid,action='a1',
-                                                              args=dict(question='Which branch?')))))
+            answered,expired='r-answer-1','r-answer-2'
+            (res/(answered+'.json')).write_text(json.dumps(dict(id=answered,decision='answered',
+                                                                answer='dev, not main')))
+            for rid in (answered,expired):
+                rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',
+                                    (gid,'bridge',json.dumps(dict(name='ask_user',rid=rid,action='a'+rid,
+                                                                  args=dict(question='Which branch?')))))
             rt.poll_requests(gid)
-            rows=[dict(r) for r in rt.store.db.execute(
-                'SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,))]
-            self.assertEqual(len(rows),1,rows)
-            self.assertIn('answer to your question '+rid,rows[0]['text'])
-            self.assertEqual(rows[0]['source'],'harness','the answer is the harness speaking, not the human')
+            rows={r['text'].split(']')[0].lstrip('['):r['source'] for r in
+                  rt.store.db.execute('SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,))}
+            self.assertIn('answer to your question '+answered,rows)
+            self.assertEqual(rows['answer to your question '+answered],'',
+                             'the owner answering is the human speaking')
+            # the unanswered one took its quiet branch (`_bridge` returned it, nothing filed): drive the road the
+            # expiry actually takes, the row `poll_requests` writes when `_bridge` says `by: timeout`
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                (gid,'[answer to your question %s] {}' % expired,'nudge','harness'))
+            # `judge.evidence` reads applied steers, not inbox rows: move them the way `_tick` does
+            for r in list(rt.store.db.execute('SELECT id,text,kind,source FROM inbox WHERE goal=? AND consumed=0 '
+                                              'ORDER BY id', (gid,))):
+                rt.store.add_steer(gid, r['text'], r['kind'], r['source'])
+                rt.store.db.execute('UPDATE inbox SET consumed=1 WHERE id=?', (r['id'],))
             out=rt._restate_goal(gid,[])[-1]['content']
             human,_,notes=out.partition('[harness notes,')
             self.assertIn('[steer #1] please use tabs',human,'a steer with no kind is labelled `steer`')
             self.assertNotIn('Reply in '+REPLY_LANGUAGE,human)
+            self.assertIn('answer to your question '+answered,human,
+                          "the owner's answer is restated as theirs, not as the harness's")
+            self.assertIn('dev, not main',human)
             self.assertIn('[nudge from the harness #2] Reply in '+REPLY_LANGUAGE,notes,
                           'a harness note with no kind is labelled `nudge from the harness`')
-            self.assertIn('answer to your question '+rid,notes)
+            self.assertIn('answer to your question '+expired,notes)
+            from caminus.ember.resident import judge
+            brief=judge.evidence(rt,gid,'done','')
+            self.assertIn('dev, not main',brief,'the finish judge sees the answer as a human steer')
         finally:
             rt.mail.close();rt.store.close()
 
@@ -4143,6 +4163,37 @@ for line in sys.stdin:
         self.assertEqual(cfg.get('language'),'Korean','the writer kept the name it set')
         self.assertEqual(cfg.get('marker'),1,'the writer did not revert a key it never read under the lock')
 
+    def test_an_op_that_settles_one_key_keeps_a_key_another_op_settled_meanwhile(self):
+        # The Ember review of #390: `config_lock` was taken by `agent language` and by nothing else, while every
+        # other op that writes config.json read the file once, changed its own key and wrote the whole file back.
+        # `atomic_json` only makes each write whole, so two such ops that both read before either wrote lost one
+        # update. The lock alone would not have been enough here: the fix is that each op hands config_write the
+        # read it based its change on, and the write is a three-way merge onto a fresh read taken under the lock.
+        # The lock is held here for the whole read-modify-write of the op under test, so a write built on the
+        # pre-lock read would revert the key this test lands and does not.
+        import fcntl
+        from caminus.ember.resident.store import atomic_json
+        stale=json.loads((self.home/'config.json').read_text())
+        self.assertNotIn('language',stale,'the fixture starts without the key the other writer settles')
+        self.assertFalse(stale.get('sim'),'the fixture starts with the SIM log unset (the op below sets it)')
+        with (self.home/'config.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            p=subprocess.Popen(self.argv('sim',['--on']),
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.processes.append(p)
+            # another op lands a key while the writer is between its read and its write
+            atomic_json(self.home/'config.json',{**stale,'language':'Korean'})
+            time.sleep(.2)
+            self.assertFalse(json.loads((self.home/'config.json').read_text()).get('sim'),
+                             'the writer is blocked on the lock, not racing the test')
+            fcntl.flock(held,fcntl.LOCK_UN)
+        out,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,0,out+'\n'+err)
+        cfg=json.loads((self.home/'config.json').read_text())
+        self.assertTrue(cfg.get('sim'),'the writer settled the key it was asked to settle')
+        self.assertEqual(cfg.get('language'),'Korean',
+                         'the writer did not revert a key another op settled while it held the file open')
+
     def test_follow_config_reads_the_config_and_writes_nothing(self):
         # The review of 133afff named `runtime._follow_config` as a second, unlocked writer of config.json, so
         # the race `config_lock` closes would still be live between a daemon and `agent language`. It is not a
@@ -4170,19 +4221,44 @@ for line in sys.stdin:
         pkg=ROOT/'python'/'caminus'/'ember'/'resident'
         files=sorted(pkg.glob('*.py'))
         self.assertGreater(len(files),10,'the glob reads the resident package (a folder that moved would pass)')
+        # The source half, as the review of #390 asked: the old check asserted only which *file* held the
+        # writes, so it passed for a call that wrote config.json in the open - it named the lock and pinned
+        # nothing. Each write must now sit in a function that takes the lock, and there are only two such
+        # functions: `config_write` (an op's own change merged onto a read taken under the lock) and
+        # `write_config_whole` (a home being created, which has no earlier read to merge onto). A new bare
+        # `atomic_json(home/'config.json', cfg)` anywhere in the package fails here with its location.
         writers={}
+        enclosers={}
         for f in files:
-            for node in ast.walk(ast.parse(f.read_text())):
+            tree=ast.parse(f.read_text())
+            for node in ast.walk(tree):
                 if not isinstance(node,ast.Call):
                     continue
                 name=getattr(node.func,'id',None) or getattr(node.func,'attr',None)
                 if name!='atomic_json':
                     continue
-                if any(isinstance(n,ast.Constant) and isinstance(n.value,str) and 'config.json' in n.value
-                       for n in ast.walk(node)):
-                    writers.setdefault(f.name,[]).append(node.lineno)
+                if not any(isinstance(n,ast.Constant) and isinstance(n.value,str) and 'config.json' in n.value
+                           for n in ast.walk(node)):
+                    continue
+                writers.setdefault(f.name,[]).append(node.lineno)
+                inside=[fn.name for fn in ast.walk(tree)
+                        if isinstance(fn,ast.FunctionDef) and fn.lineno<=node.lineno<=fn.end_lineno]
+                enclosers[(f.name,node.lineno)]=inside[-1] if inside else '(module)'
         self.assertEqual(set(writers),{'cli.py'},
                          'config.json is written only by the CLI ops that hold config_lock: %s' % writers)
+        self.assertEqual(set(enclosers.values()),{'config_write','write_config_whole'},
+                         'every config.json write sits in a function that holds config_lock, and an op that '
+                         'changed one key of a config it read uses config_write so it cannot revert a key '
+                         'another op settled meanwhile; these do not: %s' % enclosers)
+        # And both of those functions really lock, read and write, in that order - the test above would pass
+        # for a helper that forgot the lock.
+        self.assertEqual(len(writers['cli.py']),2,
+                         'exactly the two locking helpers write config.json directly: %s' % writers['cli.py'])
+        src=(pkg/'cli.py').read_text()
+        for fn in ('config_write','write_config_whole'):
+            body=ast.get_source_segment(src,next(n for n in ast.walk(ast.parse(src))
+                                                 if isinstance(n,ast.FunctionDef) and n.name==fn))
+            self.assertIn('with config_lock(home):',body,'%s does not hold config_lock' % fn)
 
     def test_a_borrowed_term_is_not_a_language_drift_whatever_script_it_is_written_in(self):
         # `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or
@@ -10523,6 +10599,55 @@ for line in sys.stdin:
         holder.close()
         self.assertNotIn('error',out,'the opener completed once the lock was released')
         self.assertEqual(out.get('mode'),'wal','and the database ends up in WAL')
+
+    def test_an_up_to_date_store_opens_without_taking_the_write_lock(self):
+        # The Opus review of #390: `Store.__init__` ran `_migrate` on every open, and `_migrate` took
+        # `self.transaction()`, which is `BEGIN IMMEDIATE` - the *write* lock. So every read-only caller
+        # (`status`, `events`, `stream`, the panel's polls) queued behind the daemon's write transaction for
+        # `busy_timeout` and then failed with `database is locked`, on a store that needed no migration at all.
+        # The fix reads the schema unlocked and returns before any transaction; this pins the timing, because
+        # "did not raise" alone would still pass on an opener that waited out the whole timeout.
+        import sqlite3
+        home=self.home/'uptodate';home.mkdir()
+        Store(home).close()                        # (a current store: nothing left for the next open to add)
+        holder=sqlite3.connect(home/'agent.sqlite3',timeout=10,isolation_level=None)
+        holder.execute('PRAGMA journal_mode=WAL')
+        holder.execute('BEGIN IMMEDIATE')          # another writer holds the write lock, as the daemon does
+        try:
+            t=time.monotonic()
+            try:
+                s=Store(home)
+            except sqlite3.OperationalError as e:
+                self.fail('opening an up-to-date store waited for the write lock and failed: %s' % e)
+            else:
+                s.close()
+            took=time.monotonic()-t
+        finally:
+            holder.execute('ROLLBACK');holder.close()
+        self.assertLess(took,2.0,
+                        'an up-to-date store opened in %.1fs: it queued on the write lock (busy_timeout is 10s)'
+                        % took)
+        # and the check that lets it skip is not a permanent "already done": a column dropped from the schema
+        # must still be added back, or the skip would be a way to leave a broken store broken. (Read on a raw
+        # connection: opening a Store migrates, which would restore the column before it could be observed.)
+        s=Store(home)
+        try:
+            s.db.execute('ALTER TABLE goals DROP COLUMN wake_note')
+        finally:
+            s.close()
+        raw=sqlite3.connect(home/'agent.sqlite3')
+        try:
+            cols={r[1] for r in raw.execute('PRAGMA table_info(goals)')}
+        finally:
+            raw.close()
+        self.assertNotIn('wake_note',cols,'the column is really gone before the next open')
+        Store(home).close()
+        raw=sqlite3.connect(home/'agent.sqlite3')
+        try:
+            cols={r[1] for r in raw.execute('PRAGMA table_info(goals)')}
+        finally:
+            raw.close()
+        self.assertIn('wake_note',cols,'an incomplete store still migrates: the skip is not permanent')
 
     def test_the_goal_queue_lists_moves_and_removes_queued_goals(self):
         a=self.cmd('send',['first'])['id']
