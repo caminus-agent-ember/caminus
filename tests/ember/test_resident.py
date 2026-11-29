@@ -2728,6 +2728,46 @@ for line in sys.stdin:
         self.assertFalse(st['workers'][0]['running'])
         self.assertEqual(st['workers'][0]['outcome'],'completed')
 
+    def test_a_child_receives_its_task_in_the_message_the_model_reads(self):
+        # #384 review P1: the child goal was created with `_enqueue('')`, so messages[0] was the timestamp line
+        # alone and the CHILD_PROMPT (task, done check, the permission rules, the worktree path) was written only
+        # into the goals.prompt COLUMN. The request is [system(), *messages] and context_message carries memory,
+        # IDENTITY, MODEL and REPLY LIMIT but never goals.prompt, so the child's first - and usually only -
+        # request had no task in it and the child invented its report. The script below is the proven read-only
+        # child session; what is new is that it asserts on the message the model was actually given.
+        (self.home/'the-zebra-file.txt').write_text('first\nmarker line\nlast\n')
+        self.gates_on()
+        self.replies(
+            call('define_done',dict(check='the marker line is quoted from the-zebra-file.txt')),
+            call('delegate',dict(task='Find the marker line in the-zebra-file.txt and quote it.',
+                                 done_check='the-zebra-done-check sentence is in the summary')),
+            # the child's own turns
+            call('terminal',dict(command='grep -n marker the-zebra-file.txt')),
+            call('define_done',dict(check='the-zebra-file.txt has a marker line')),
+            call('verify',dict(evidence='grep printed 2:marker line')),
+            call('finish',dict(summary='the-zebra-file.txt line 2 is "marker line".')),
+            # back in the parent
+            call('verify',dict(evidence='the child quoted line 2 of the-zebra-file.txt')),
+            call('finish',dict(summary='The marker line is "marker line" (the-zebra-file.txt line 2).')))
+        goal=self.cmd('once',['--goal','Ask a child about the file.'])
+        self.assertEqual(goal['state'],'completed')
+        # the child's stored conversation: the first message the model would read names the task
+        child=self.cmd('status')['workers'][0]['child']
+        import sqlite3
+        db=sqlite3.connect(self.home/'agent.sqlite3');db.row_factory=sqlite3.Row
+        try:
+            msgs=json.loads(db.execute('SELECT messages FROM goals WHERE id=?',(child,)).fetchone()['messages'])
+        finally:db.close()
+        first=str(msgs[0].get('content',''))
+        self.assertIn('the-zebra-file.txt',first,'the child\u2019s first message does not name its task')
+        self.assertIn('the-zebra-done-check sentence',first,'the child\u2019s first message does not carry its done check')
+        self.assertIn('read-only',first,'the child\u2019s first message does not carry its permission rules')
+        # and through the transport: some request the model answered carried the task as its first USER message
+        # (a request is [system(), *messages]). The parent's own first user message is its goal text ("Ask a child
+        # about the file."), so a hit here is the child's request, not the parent's.
+        firsts=[str((b.get('messages') or [{},{}])[1].get('content','')) for k,b in Endpoint.seen if k==self.key]
+        self.assertTrue(any('the-zebra-file.txt' in f for f in firsts),
+                        'no request to the model carried the child\u2019s task in its first user message')
     def test_parallel_children_run_in_the_background_and_collect_reads_them(self):
         # wait=false: the child is an ordinary queued goal. The parent parks (waiting_children) and the loop's
         # settle wakes it with one message naming the reports; collect hands it the structured ones. The child's

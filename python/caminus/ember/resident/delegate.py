@@ -714,9 +714,18 @@ def start(rt, parent, args, prepared=None):
                                      perms_text=WRITE_TEXT if p['permissions'] == 'write' else READ_TEXT)
         if worktree:
             prompt += '\nYour worktree: %s (branch %s, off %s). Name files relative to it.' % (worktree, branch, base[:12])
-        # the goals.prompt column too (a card and a restart read it); store.update refuses it on purpose - the
-        # generic API never rewrites a goal's prompt, which for a top-level goal is the human's own words
-        rt.store.db.execute('UPDATE goals SET prompt=? WHERE id=?', (prompt, child))
+        # The task has to reach the CHILD'S MODEL, not just the queue: the request is `[system(), *messages]` and
+        # nothing in the child's turn reads `goals.prompt` (`context_message` carries memory, IDENTITY, MEMORY's
+        # index, MODEL and REPLY LIMIT; `_restate_goal` reads the prompt but only after a compaction), so
+        # `_enqueue('')` left the child's first and usually only request with an empty user message - it never saw
+        # the task, the done check or (a writing child) its worktree path, and the parent read a report about
+        # whatever the child invented (#384 review P1). Rewrite `messages[0]` with the same prompt, stamped the way
+        # `_enqueue` stamps a goal's first message, and keep the prompt column in step because a card and a
+        # restart read it. store.update still refuses this: the generic API never rewrites a goal's prompt, which
+        # for a top-level goal is the human's own words.
+        rt.store.db.execute('UPDATE goals SET prompt=?, messages=? WHERE id=?',
+                            (prompt, json.dumps([dict(role='user',
+                                                      content=rt.store.stamp(child, prompt, always=True))]), child))
         rt.store.delegate_add(child, parent, p['who'].get('model') or '', p['who'].get('provider') or '',
                               p['role'], p['cap_usd'], permissions=p['permissions'], worktree=worktree,
                               branch=branch, base=base, repo=top)
