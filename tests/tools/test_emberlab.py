@@ -175,6 +175,17 @@ c4 = report.compare(both, 'A', 'B')
 check(c4['errored'] == ['xA0', 'xB0'] and c4['counted'] == []
       and c4['brains'][0]['base']['runs'] == 2 and c4['brains'][0]['arm']['runs'] == 2,
       f'compare: an error in both arms is the transport\'s: left out, and left for a rerun ({c4["errored"]})')
+# a folder where every run of every brain ended in error (an SSH drop, a dead endpoint) has no row a verdict can read:
+# `compare` said "no difference" with an empty `brains`, which reads as a measured tie on a bare `lab.py compare`
+# (#385 review P2). `propose` never closes a record on this, but the verdict itself must not claim a result.
+alle = mk('x', 'A', 3, 3) + mk('x', 'B', 3, 3)
+for r in alle:
+    r.update(state='error', check=False, finished=False, false_completion=False)
+c5 = report.compare(alle, 'A', 'B')
+check(c5['verdict'].startswith('incomplete') and c5['brains'] == []
+      and 'left out' in report.compare_md(c5) and 'no difference' not in report.compare_md(c5),
+      f'compare: every run in error is not a "no difference" verdict ({c5["verdict"]!r}; {len(c5["brains"])} brains)')
+
 
 # ---- session (driven: we are the model)
 so = S / 'sessions'
