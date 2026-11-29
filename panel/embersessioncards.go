@@ -366,33 +366,83 @@ func intersperse(xs []string, sep string) []string {
 	return out
 }
 
+// cardHeights is one height per card row the switcher draws, in order: a row is as tall as its tallest card, and a
+// card with children is taller than the base seven lines by its children's rows (the workers row, then up to three
+// child lines and a "+N more"), so a fixed seven undercounts it (#384 review).
+func (m emberModel) cardHeights() []int {
+	w := max(18, m.width-2)
+	cols, cw := cardCols(w), cardWidth(w)
+	cards := m.switcherCards()
+	total := (m.cardCount() + cols - 1) / cols
+	out := make([]int, 0, total)
+	for i := 0; i < total; i++ {
+		h := 1
+		for j := i * cols; j < min((i+1)*cols, m.cardCount()); j++ {
+			lines := len(m.newSessionCard(false, cw)) // the last card is "+ new session"
+			if j < len(cards) {
+				lines = len(m.sessionCardView(cards[j], false, cw))
+			}
+			h = max(h, lines)
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 // cardRows is the first card row shown and how many fit: the rows around the selection, as many as the height holds.
+// The rows' own heights decide, not a fixed seven lines each: counting a tall card as seven drew the switcher past
+// the bottom of the screen, and cardAt then mapped its lower lines to the row below it (#384 review).
 func (m emberModel) cardRows() (first, rows int) {
 	cols := cardCols(max(18, m.width-2))
-	total := (m.cardCount() + cols - 1) / cols
-	extra := 0
-	if m.chat.pickerRestore { // the closed sessions' lines take the hint's place, five more at most
-		extra = 5
+	heights := m.cardHeights()
+	total := len(heights)
+	if total == 0 {
+		return 0, 1
 	}
-	rows = max(1, min(total, (m.height-8-extra)/7))
-	first = max(0, min(m.chat.pickerSel/cols-rows+1, total-rows))
-	return first, rows
+	budget := m.height - 8
+	if m.chat.pickerRestore { // the closed sessions' lines take the hint's place, five more at most
+		budget -= 5
+	}
+	sel := m.chat.pickerSel / cols
+	for k := total; k >= 1; k-- { // the most rows that fit, the selection's row at the window's bottom
+		first = max(0, min(sel-k+1, total-k))
+		sum := 0
+		for i := first; i < first+k; i++ {
+			sum += heights[i]
+		}
+		if sum <= budget || k == 1 {
+			return first, k
+		}
+	}
+	return 0, 1
 }
 
 // cardAt is the card under a click at (x, y) on the screen, or -1: the switcher sits directly above the status line.
 func (m emberModel) cardAt(x, y int) int {
 	top := m.height - lipgloss.Height(m.chatFoot(max(20, m.width))) - lipgloss.Height(m.pickerBox())
-	row, cardH := y-top-1, 7
+	row := y - top - 1
 	if row < 0 || x < 0 {
 		return -1
 	}
-	cols, cw := cardCols(max(18, m.width-2)), cardWidth(max(18, m.width-2))
+	w := max(18, m.width-2)
+	cols, cw := cardCols(w), cardWidth(w)
 	first, rows := m.cardRows()
-	r, c := row/cardH, x/(cw+1)
-	if c >= cols || r >= rows {
+	heights := m.cardHeights()
+	r := -1 // the row band the click falls in: each is as tall as its tallest card, so a short card is padded
+	for i := first; i < min(first+rows, len(heights)); i++ {
+		if row < heights[i] {
+			r = i
+			break
+		}
+		row -= heights[i]
+	}
+	if r < 0 {
 		return -1
 	}
-	r += first
+	c := x / (cw + 1)
+	if c >= cols {
+		return -1
+	}
 	if i := r*cols + c; i < m.cardCount() {
 		return i
 	}
