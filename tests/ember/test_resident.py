@@ -9789,6 +9789,36 @@ for line in sys.stdin:
         reflect._ask(rt,'g2',[dict(role='user',content='x')])
         self.assertEqual(calls,[('account','g2'),('meter','g2')])
 
+    def test_the_abandoned_call_is_bounded_by_the_output_room_it_was_sent_with(self):
+        # #383 review P3: `_unpriced` priced `completion_tokens=MAX_TOKENS` (700), but `complete()` rewrites a
+        # below-SHORT_CALL budget to `min(SHORT_CALL, remaining)` (4096) for a chat-completions provider. So the
+        # "upper bound" that exists to keep a spent total honest read up to ~6x low on the output side. It must
+        # price the cap the call was actually sent with: SHORT_CALL for chat completions, MAX_TOKENS for Messages
+        # (which takes the 700 as given - its thinking switch is a field, not extra room).
+        from caminus.ember.resident import reflect
+        from caminus.ember.resident.model import SHORT_CALL, price, price_row
+        msgs=[dict(role='user',content='x'*400)]
+        class Chat:
+            api='openai';config={'model':'claude-haiku-5-5'}
+            def context_size(self):return 200000
+            def tokens(self,m,t):return 100
+        class Messages(Chat):
+            api='anthropic'
+        class Rt:
+            def __init__(self,model):self.model=model
+        row=price_row('claude-haiku-5-5')
+        self.assertIsNotNone(row,'the fixture model has no price row; pick another')
+        chat=reflect._unpriced(Rt(Chat()),msgs)
+        want_chat=price('claude-haiku-5-5',{'prompt_tokens':len(json.dumps(msgs).encode())+256*len(msgs),
+                                            'completion_tokens':min(SHORT_CALL,200000-100-256)})
+        self.assertAlmostEqual(chat,want_chat,places=9,
+                               msg='the abandoned call was not bounded by the cap complete() sends')
+        self.assertGreater(chat,price('claude-haiku-5-5',{'prompt_tokens':len(json.dumps(msgs).encode())+256*len(msgs),
+                                                          'completion_tokens':reflect.MAX_TOKENS}),
+                           'the bound still prices MAX_TOKENS, not the room actually asked for')
+        self.assertEqual(reflect._output_cap(Rt(Messages()),msgs),reflect.MAX_TOKENS,
+                         'Messages takes the budget as given; its bound must stay MAX_TOKENS')
+
 
 class Wire:
     """a fake urlopen for the Messages API: records each request, answers with SSE lines or an HTTP error"""

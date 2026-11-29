@@ -228,6 +228,28 @@ def _charge_estimate(rt, gid, usd):
 
 
 
+def _output_cap(rt, msgs):
+    """The output room the abandoned call was actually SENT with: the cap `complete()` gave it, not `MAX_TOKENS`.
+
+    `complete()` sends a below-`SHORT_CALL` budget as `min(SHORT_CALL, remaining)` to a chat-completions provider
+    (model.py: a short side call runs with thinking off, and unused room is not billed), so a reflection asked for
+    with `MAX_TOKENS`=700 can be billed for up to `SHORT_CALL`=4096 output tokens. Messages takes the 700 as given
+    (its thinking switch is a field, not extra room). Pricing `MAX_TOKENS` on both read ~6x low in the one path
+    that exists to keep the ledger honest (#383 review P3).
+    """
+    model = getattr(rt, 'model', None)
+    if getattr(model, 'api', None) == 'anthropic':
+        return MAX_TOKENS
+    try:
+        from .model import SHORT_CALL
+        remaining = model.context_size() - model.tokens(msgs, []) - 256
+        if remaining < 1:
+            return MAX_TOKENS          # complete() refuses before sending: nothing to bound
+        return min(SHORT_CALL, remaining)
+    except Exception:
+        return MAX_TOKENS              # an upper bound is a courtesy, never a reason to lose the skip
+
+
 def _unpriced(rt, msgs):
     """What an abandoned call may have cost, as an upper bound: never a charge.
 
@@ -235,8 +257,8 @@ def _unpriced(rt, msgs):
     finally returns. Pricing `last_usage` here would charge the *previous* call, or the same call twice when the
     thread lands, which is why the caller does not price it (test_an_abandoned_reflection_call_is_not_priced_by_the
     _caller). What it can do is say how much is missing from the ledger: the input as sent, counted the way the
-    model's own fallback counter counts it (UTF-8 bytes plus framing), and the whole output cap, priced at the
-    model's rates. An unpriced model says None rather than a guessed dollar figure (#383 review P2)."""
+    model's own fallback counter counts it (UTF-8 bytes plus framing), and the whole output cap `complete()` sent,
+    priced at the model's rates. An unpriced model says None rather than a guessed dollar figure (#383 review P2)."""
     if not msgs:
         return None
     try:
@@ -244,7 +266,7 @@ def _unpriced(rt, msgs):
         model = getattr(rt, 'model', None)
         config = getattr(model, 'config', None) or {}
         usage = dict(prompt_tokens=len(json.dumps(msgs, ensure_ascii=False).encode()) + 256 * len(msgs),
-                     completion_tokens=MAX_TOKENS)
+                     completion_tokens=_output_cap(rt, msgs))
         return price(config.get('model'), usage, (getattr(model, 'last_call', None) or {}).get('served'))
     except Exception:
         return None              # an upper bound is a courtesy in the event, never a reason to lose the skip
