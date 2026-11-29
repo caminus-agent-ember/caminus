@@ -78,7 +78,7 @@ class Agent(Local):
         home = self._ssh('printf %s "$HOME"', 30).stdout.decode().strip()
         if not home.startswith('/'):
             raise RuntimeError('the agent account did not answer over SSH (is `caminus ember setup` done?)')
-        self.root = Path(home) / 'lab' / Path(out).resolve().name
+        self.root = agent_root(home, out)
         self.programs = {}
 
     def _ssh(self, script, timeout, stdin=None):
@@ -130,6 +130,16 @@ class Agent(Local):
 
     def read(self, path):
         return self._ssh(f'cat {shlex.quote(path)} 2>/dev/null', 60).stdout
+
+
+def agent_root(home, out):
+    """The agent account's folder for one `--out`: its basename plus a digest of the whole resolved path.
+
+    `~/a/run` and `~/b/run` are two experiments. Keyed on the basename they were one folder, and `fresh` rm -rf'd the
+    other's live run (#385 review, Opus P2). The basename stays in the name for a human listing ~/lab.
+    """
+    out = Path(out).resolve()
+    return Path(home) / 'lab' / f'{out.name}-{hashlib.sha256(str(out).encode()).hexdigest()[:12]}'
 
 
 def kind(explicit, brains):
