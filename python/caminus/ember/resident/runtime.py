@@ -2536,9 +2536,11 @@ class Runtime:
         if slow and time.time() - slow < GATE_SLOW_EVERY:
             self._gate_dirty.add(gid)        # still owed: it runs once the interval is up
             return
-        from .judge import run_gate
+        from .judge import gate_root, run_gate
         t0 = time.time()
-        ok, out = run_gate(self.home, gate, timeout=GATE_TURN_TIMEOUT, stop=self.stopping)
+        # the tree the goal works in: a writing child's gate is checked from its worktree, so it must run there
+        ok, out = run_gate(self.home, gate, timeout=GATE_TURN_TIMEOUT, stop=self.stopping,
+                           root=gate_root(self, gid))
         took = time.time() - t0
         if self.stopping():
             return                           # cut short by the daemon's exit: nothing decided (the finish gate still runs)

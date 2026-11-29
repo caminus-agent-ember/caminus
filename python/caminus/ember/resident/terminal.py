@@ -248,14 +248,17 @@ def shell_argv(cwd, command):
 SHELL = '/bin/bash'
 
 
-def worker_env(home):
+def worker_env(home, root=None):
     """The environment of the agent's commands (terminal jobs and the done check's gate): the daemon's, without the
     model API key (a key it could print is a key it could leak; a key in a file this account can read is not protected
-    by this), with $WORKSPACE."""
+    by this), with $WORKSPACE.
+
+    root: the tree a command starts in, when it is not the agent home - a writing child's done check, which is
+    judged against its worktree (#384 review P2). The keys and the agent's config still come from home."""
     env = dict(os.environ)
     # $WORKSPACE: the agent's workspace, where the file tools' relative paths start (~ is the account home: an agent
-    # wrote a file by a relative path, then looked for it under ~ in the shell)
-    env['WORKSPACE'] = str(home)
+    # wrote a file by a relative path, then looked for it under ~ in the shell). A child's gate names its worktree.
+    env['WORKSPACE'] = str(root or home)
     try:
         name = json.loads((Path(home) / 'config.json').read_text()).get('api_key_env', 'CAMINUS_AGENT_API_KEY')
     except (OSError, ValueError, AttributeError):

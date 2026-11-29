@@ -3401,6 +3401,48 @@ for line in sys.stdin:
             self.assertEqual(len([e for e in rt.store.events() if e['kind']=='gate']),1,'the refused gate did not run')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_writing_childs_read_only_gate_runs_in_its_worktree(self):
+        # #384 re-review P2: gate_refusal accepts a writing child's read-only gate (`test -f marker.txt`,
+        # `git diff --quiet`) by path-checking it FROM the worktree (`base=wt`), so the `cd <wt> &&` prefix is
+        # waived - but run_gate always did cwd=home, so the shell started in the agent home. The child's done
+        # check then read the PARENT's tree: it passed on a parent file while the child's own change was broken,
+        # or failed on a parent file the child's `read` is refused, and it touched the tree the worktree
+        # confinement promises never to touch. The gate is now rooted where its path check rooted it.
+        from caminus.ember.resident import judge
+        from caminus.ember.resident.terminal import worker_env
+        wt=self.home/'worktrees'/'gate-root'
+        wt.mkdir(parents=True,exist_ok=True)
+        (wt/'marker.txt').write_text('fixed\n')
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5,permissions='write',worktree=str(wt))
+            self.assertEqual(judge.gate_root(rt,child),wt,'the tree a child gate is judged against is its worktree')
+            self.assertEqual(judge.gate_root(rt,parent),rt.home,'a top-level goal keeps its home')
+            self.assertEqual(worker_env(self.home,root=wt)['WORKSPACE'],str(wt),'$WORKSPACE names the worktree')
+            self.assertEqual(worker_env(self.home)['WORKSPACE'],str(self.home),'the agent home is unchanged')
+            # marker.txt exists only in the worktree: judged against the worktree it passes, against the home it fails
+            ok,out=judge.run_gate(rt.home,'test -f marker.txt',root=judge.gate_root(rt,child),timeout=30)
+            self.assertTrue(ok,'the gate ran in the worktree: %s' % out)
+            ok,out=judge.run_gate(rt.home,'test -f marker.txt',timeout=30)
+            self.assertFalse(ok,'the same gate in the agent home does not see the worktree file (the bug this pins)')
+            # a gate that names a path outside the worktree sees the worktree, not the home, so it fails visibly:
+            # the confinement it was accepted under is the one it runs under
+            (self.home/'parent-only.txt').write_text('secret\n')
+            ok,out=judge.run_gate(rt.home,'test -f parent-only.txt',root=judge.gate_root(rt,child),timeout=30)
+            self.assertFalse(ok,'a child gate cannot read a file only the parent has')
+            # and the finish path uses that root: the gate event records a PASS for the worktree gate
+            rt.store.update(child,gate='test -f marker.txt')
+            try:
+                judge.review(rt,child,dict(summary='done'))
+            except Exception:
+                pass                                  # the judge's model is not part of this claim: the gate ran first
+            gates=[e for e in rt.store.events() if e['kind']=='gate']
+            self.assertTrue(gates and gates[-1]['data']['passed'] is True,
+                            'review judged the worktree gate against the worktree')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_child_gate_must_be_a_read_only_command(self):
         # define_done's gate runs any shell command at finish (and after a change turn): a child called
         # define_done(gate='touch gate_pwned && grep -q x f.txt'), finish ran it, and the report said completed
