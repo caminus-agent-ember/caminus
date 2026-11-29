@@ -128,8 +128,10 @@ class Arm:
         self.config, self.env = dict(config or {}), dict(env or {})
         if not (self.checkout / 'python' / 'caminus' / 'ember' / 'resident' / 'cli.py').exists():
             raise ValueError(f'arm {name}: {self.checkout} is not a Caminus checkout')
-        self.commit, self.dirty, self.tree_sha = (checkout_state(self.checkout)[k]
-                                                  for k in ('commit', 'dirty', 'tree_sha'))
+        # one snapshot: three calls read three trees, and a commit landing between them would pair this commit with
+        # the next tree's digest (#385 review, Opus P3)
+        state = checkout_state(self.checkout)
+        self.commit, self.dirty, self.tree_sha = state['commit'], state['dirty'], state['tree_sha']
         self.runtime_sha = None           # the agent host's uploaded zipapp name, known only after prepare()
 
     def describe(self):

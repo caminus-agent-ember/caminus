@@ -1142,10 +1142,10 @@ check(hosts_mod.local_refusal('local', real) and not hosts_mod.local_refusal(Non
       'propose: local_refusal is one rule (real + local host + no --unsafe-local), read by run and propose')
 # two --out folders that end in the same name are two experiments: keyed on the basename they shared one agent-host
 # folder, where `fresh` rm -rf'd the other's live run (#385 review, Opus P2)
-ra, rb = hosts_mod.agent_root('/home/agent', str(S / 'same' / 'run')), \
-    hosts_mod.agent_root('/home/agent', str(S / 'other' / 'run'))
-check(ra != rb and ra.parent == Path('/home/agent/lab') and ra.name.startswith('run-')
-      and ra == hosts_mod.agent_root('/home/agent', str(S / 'same' / 'run')),
+ra, rb = hosts_mod.agent_root('/srv/agent', str(S / 'same' / 'run')), \
+    hosts_mod.agent_root('/srv/agent', str(S / 'other' / 'run'))
+check(ra != rb and ra.parent == Path('/srv/agent/lab') and ra.name.startswith('run-')
+      and ra == hosts_mod.agent_root('/srv/agent', str(S / 'same' / 'run')),
       f'the agent host folder is keyed on the whole --out path, not its basename ({ra.name} vs {rb.name})')
 r11 = sim_record(ph, status='proposed')
 free = S / 'propose-free'
