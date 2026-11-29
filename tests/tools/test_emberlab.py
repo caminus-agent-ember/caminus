@@ -297,6 +297,35 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'anth
 check(p.returncode != 0 and '--unsafe-local' in (p.stderr + p.stdout) and not po.exists(),
       f'propose: a paid real brain on the local host needs --unsafe-local too, like lab.py run ({p.returncode}; '
       f'{(p.stderr + p.stdout)[-300:]})')
+# `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
+# a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
+pc = S / 'propose-carried'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1", "relay": true}', '--only', 'read',
+        '--out', str(pc))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pc.exists(),
+      f'propose: a --config carrying a relayed brain is billed, so it needs --approve-paid ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1", "relay": true}', '--only', 'read',
+        '--out', str(pc), '--dry-run')
+check(p.returncode == 0 and '- config selects: --config (endpoint, relay)' in p.stdout
+      and 'nothing billed' not in p.stdout and 'a real run also needs' in p.stdout and '--approve-paid' in p.stdout
+      and not pc.exists(),
+      f'propose: the plan names the brain the config selects and does not claim nothing is billed '
+      f'({p.returncode}; {p.stdout[-400:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1"}', '--only', 'read', '--host', 'local', '--out', str(pc),
+        '--dry-run')
+check(p.returncode == 0 and '- config selects: --config (endpoint)' in p.stdout
+      and '- host: local' in p.stdout and 'a real run also needs' in p.stdout and '--unsafe-local' in p.stdout,
+      f'propose: a config naming a loopback endpoint with no relay is a real model, so an explicit local host needs '
+      f'--unsafe-local ({p.returncode}; {p.stdout[-400:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1"}', '--only', 'read', '--out', str(pc), '--dry-run')
+check(p.returncode == 0 and '- host: agent' in p.stdout and 'a real run also needs' not in p.stdout,
+      f'propose: the same config without --host moves the run to the agent host, so nothing is left to approve '
+      f'({p.returncode}; {p.stdout[-400:]})')
 # the flag that unlocks the local host is one name only: `--unsafe-local`. The alias this branch once carried
 # (`--unsafe-free`) is gone, so `run --help` must not list it and `propose` must not accept it (#385 P1-1)
 for cmd in ('run', 'propose'):
