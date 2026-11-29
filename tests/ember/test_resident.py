@@ -3711,6 +3711,55 @@ for line in sys.stdin:
             self.assertEqual([d['child'] for d in done],[orphan])
         finally:rt.mail.close();rt.store.close()
 
+    def test_sweep_closes_a_row_whose_child_goal_is_gone(self):
+        # #384 review P1: settle guarded the child's goal read but sweep did not, so a delegates row left behind by a
+        # hand edit or a partial restore (the schema has no foreign key) raised `unknown goal` out of Runtime.run
+        # before the first pass: the daemon failed to start on every restart and never reached settle, the one place
+        # that closes this row. sweep now closes it from the row itself, the way settle does.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            gone=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(gone,parent,'','','worker',0.5)
+            with rt.store.transaction():rt.store.db.execute('DELETE FROM goals WHERE id=?',(gone,))
+            with self.assertRaises(ValueError):
+                rt.store.goal(gone)
+            delegate.sweep(rt)              # must not raise: the daemon start reaches the loop
+            row=rt.store.delegate(gone)
+            self.assertEqual(row['outcome'],'orphaned')
+            report=json.loads(row['report'])
+            self.assertEqual(report['state'],'gone')
+            self.assertEqual(report['child'],gone)
+            self.assertEqual(rt.store.goal(parent)['state'],'queued','the parent is not touched by its child\'s loss')
+            delegate.sweep(rt)              # the closed row is not closed again
+            self.assertEqual(rt.store.delegate(gone)['outcome'],'orphaned')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_child_of_a_deleted_parent_goal_finishes_instead_of_raising(self):
+        # #384 review P2: run_child read the parent's goal unguarded, so a parent goal deleted mid-run raised
+        # `unknown goal` out of the wait=true call before `_close` filed the report; the child sat runnable until a
+        # later settle. parent_gone and the state read both use _parent_state now, which answers None for a goal
+        # that is gone, and the child reports incomplete.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            rt.delegate_caps[child]=0.5
+            def fake_run(**kw):
+                with rt.store.transaction():rt.store.db.execute('DELETE FROM goals WHERE id=?',(parent,))
+                return None
+            rt.run=fake_run
+            report=delegate.run_child(rt,parent,dict(child=child,role='worker',model='',provider='',cap_usd=0.5))
+            self.assertEqual(report['outcome'],'incomplete')
+            self.assertEqual(rt.store.goal(child)['state'],'paused')
+            self.assertIn('parent goal was deleted',rt.store.goal(child)['error'])
+            self.assertEqual(rt.store.delegate(child)['outcome'],'incomplete')
+            self.assertNotIn(child,rt.delegate_caps,'the cap registration must not outlive the child')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_resident_keeps_its_own_brain_after_a_childs_run(self):
         # #384 review: a child's turn put its own brain in rt.model and nothing put the resident's back; with one
         # brain configured Brains.choose returns rt.model, so the parent's next turn - and every later goal - ran on
@@ -3809,6 +3858,80 @@ for line in sys.stdin:
                         'both children were dispatched before the parent parked')
         results=[e['data']['result'] for e in events if e['kind']=='tool_result' and e['data'].get('name')=='collect']
         self.assertEqual({c['outcome'] for c in results[0]['children']},{'completed'})
+
+    def test_park_leaves_a_paused_parent_paused(self):
+        # #384 review P2: park() moved any parent that was not cancelled to waiting_children, so a pause that
+        # landed between the action's dispatch and the park (a person's, or the watchdog's) was lifted and settle
+        # woke the goal a human had just stopped. A working parent still parks as before.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            with rt.store.transaction():rt.store.update(parent,state='paused')
+            delegate.park(rt,parent,dict(child=child))
+            self.assertEqual(rt.store.goal(parent)['state'],'paused','the park must not lift a pause')
+            self.assertFalse([e for e in rt.store.events() if e['kind']=='delegate_parked'],
+                             'a parent that did not park has no park event')
+            with rt.store.transaction():rt.store.update(parent,state='working')
+            delegate.park(rt,parent,dict(child=child))
+            self.assertEqual(rt.store.goal(parent)['state'],'waiting_children')
+            self.assertTrue([e for e in rt.store.events() if e['kind']=='delegate_parked'])
+        finally:rt.mail.close();rt.store.close()
+
+    def test_settle_closes_a_child_whose_parent_goal_is_gone(self):
+        # #384 review P2: settle read rt.store.goal(row['parent']) before closing, so a child whose parent goal was
+        # deleted with its session raised `unknown goal` out of the settle call on every pass, and its row stayed
+        # open forever. The row still closes (orphaned, named in its report) and nothing is filed into the parent
+        # that no longer exists.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            rt.delegate_caps[child]=0.5
+            rt.delegate_models[child]=rt.model
+            with rt.store.transaction():rt.store.db.execute('DELETE FROM goals WHERE id=?',(parent,))
+            self.assertTrue(delegate.settle(rt))
+            row=rt.store.delegate(child)
+            self.assertEqual(row['outcome'],'orphaned')
+            self.assertEqual(rt.store.goal(child)['state'],'paused')
+            self.assertNotIn(child,rt.delegate_caps,'the brain registration must not outlive the child')
+            self.assertFalse([e for e in rt.store.events() if e['kind']=='delegate_done'],
+                             'nothing is filed into a goal that does not exist')
+            self.assertFalse(delegate.settle(rt),'the closed row is not closed again on the next pass')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_settle_closes_a_child_whose_goal_row_is_gone(self):
+        # #384 review P2: settle guarded the parent's goal read (`_parent_state`) but read the child's unguarded, so
+        # a delegates row whose goal was deleted (a hand edit, or a restore that kept the row; the schema has no
+        # foreign key) raised `unknown goal` out of every settle pass and the row stayed open forever. The row now
+        # closes as orphaned from what it records itself, and nothing is filed into a goal that is not there.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            rt.delegate_caps[child]=0.5
+            rt.delegate_models[child]=rt.model
+            with rt.store.transaction():rt.store.db.execute('DELETE FROM goals WHERE id=?',(child,))
+            with self.assertRaises(ValueError):
+                rt.store.goal(child)
+            self.assertTrue(delegate.settle(rt),'the orphaned row closes rather than raising out of the pass')
+            row=rt.store.delegate(child)
+            self.assertEqual(row['outcome'],'orphaned')
+            report=json.loads(row['report'])
+            self.assertEqual(report['state'],'gone')
+            self.assertEqual(report['child'],child)
+            self.assertFalse(report['verified'])
+            self.assertNotIn(child,rt.delegate_caps,'the brain registration must not outlive the child')
+            self.assertNotIn(child,rt.delegate_models)
+            self.assertEqual(rt.store.goal(parent)['state'],'queued','the parent is not touched by its child\'s loss')
+            self.assertFalse(delegate.settle(rt),'the closed row is not closed again on the next pass')
+        finally:rt.mail.close();rt.store.close()
 
     def test_a_finished_delegate_child_cannot_be_continued(self):
         # `send --continue` on a completed goal revived it with no delegate check, so a child ran again on the
@@ -9452,6 +9575,133 @@ for line in sys.stdin:
         msg=str(erm.exception)
         self.assertIn('mkdir -p',msg);self.assertIn('chmod 2770',msg)
         self.assertIn('sudo',msg)
+
+    def test_delegate_off_hides_the_tool_and_a_typo_names_the_key(self):
+        # #384 review P2: config `delegate` is both the off switch and the role-model dict, and it was read as
+        # neither where it matters: `false` left the spending tool in the list the model sees, and `true` reached
+        # True.get(...) in _brain - an AttributeError _action does not catch, so the tick marked the *parent* error.
+        # switched_on / role_models read it, and prepare refuses it where the call lands.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            rt._tools=None;rt.config['delegate']=False
+            self.assertNotIn('delegate',[t['function']['name'] for t in rt.tools])
+            self.assertFalse(delegate.switched_on(rt))
+            with self.assertRaises(ValueError) as c:
+                delegate.prepare(rt,dict(task='t',done_check='d'))
+            self.assertIn('delegate is off',str(c.exception))
+            rt.config['delegate']={}
+            self.assertTrue(delegate.switched_on(rt));self.assertEqual(delegate.role_models(rt),{})
+            self.assertEqual(delegate.prepare(rt,dict(task='t',done_check='d'))['role'],'worker')
+            rt.config['delegate']=True
+            with self.assertRaises(ValueError) as c:delegate.role_models(rt)
+            self.assertIn('delegate is True',str(c.exception))
+            with self.assertRaises(ValueError):delegate.prepare(rt,dict(task='t',done_check='d'))
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_writing_childs_brace_word_and_sandbox_folder_are_checked(self):
+        # #384 review P2s: brace expansion made a word no path check can read (`.{.,}/evil` runs as `touch ../evil
+        # ./evil`), and sandbox(folder='work') resolved against the agent home - the parent's tree - which the same
+        # review made `read` refuse. Both are refused now; a folder inside the worktree, or none, still runs.
+        from caminus.ember.resident import delegate
+        wt=str(self.home/'worktrees'/'br')
+        self.assertIn('brace expansion',delegate._escaping('cd %s && touch .{.,}/evil' % wt,wt))
+        # a brace inside quotes is literal, where the shell never expands it: CI caught the first version of this
+        # check refusing every awk program (`awk '{print $1}'`), because shlex had already dropped the quotes
+        self.assertEqual(delegate._escaping('cd %s && awk \'BEGIN{system("ls")}\'' % wt,wt),'',
+                         'a run-time program is not claimed to be caught (the docstring says best effort)')
+        self.assertNotIn('brace',delegate._escaping('cd %s && awk \'{print $1}\' f.txt' % wt,wt),
+                         'a quoted awk program is not brace expansion (its `$` is refused by the $ check)')
+        self.assertEqual(delegate._escaping('cd %s && touch \\{a,b\\}' % wt,wt),'','an escaped brace is literal')
+        self.assertTrue(delegate._escaping('cd %s && cat "$(echo .{.,})/x"' % wt,wt),
+                        'a brace inside a substitution is expansion, and `$` refuses the word first')
+        row=dict(permissions='write',worktree=wt)
+        self.assertIn('worktree',delegate.refused('sandbox',dict(folder='work'),row))
+        self.assertIn('worktree',delegate.refused('sandbox',dict(folder=str(self.home/'work')),row))
+        self.assertIsNone(delegate.refused('sandbox',dict(folder=wt+'/box'),row))
+        self.assertIsNone(delegate.refused('sandbox',dict(),row),"no folder is the box's own /box")
+        self.assertIsNone(delegate.refused('sandbox',dict(folder='work')),'a read-only child may name the home')
+
+    def test_a_childs_time_cap_starts_at_its_first_turn(self):
+        # #384 review P1: the enqueue set no deadline, so a child queued behind another goal counted its cap from
+        # the enqueue and paused before its first turn; delegate.clock starts it at the first tick, lowers it to the
+        # parent's own remaining budget, and never re-starts it.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5,max_seconds=30)
+            g=rt.store.goal(child)
+            self.assertIsNone(g['deadline'],'the enqueue sets no deadline')
+            g=delegate.clock(rt,child,g)
+            self.assertAlmostEqual(g['deadline']-time.time(),30,delta=5)
+            first=g['deadline']
+            self.assertEqual(delegate.clock(rt,child,g)['deadline'],first,'a second tick does not restart the cap')
+            self.assertEqual([e['kind'] for e in rt.store.events()].count('delegate_clock'),1)
+            late=rt.store._enqueue('c2',kind='delegate')
+            rt.store.delegate_add(late,parent,'','','worker',0.5,max_seconds=600)
+            with rt.store.transaction():rt.store.update(parent,deadline=time.time()+5)
+            self.assertAlmostEqual(delegate.clock(rt,late,rt.store.goal(late))['deadline']-time.time(),5,delta=3,
+                                   msg='a child never outlives its parent')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_pause_lands_on_a_parent_parked_on_its_children(self):
+        # #384 review P1: /pause listed queued/working/waiting_model/waiting_user/waiting_root, so a parent parked
+        # on a wait=false child (waiting_children) ignored the human's pause until the child settled.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('p')
+            with rt.store.transaction():rt.store.update(gid,state='waiting_children')
+            rt.store.request(gid,'pause')
+            rt._apply_pauses()
+            self.assertEqual(rt.store.goal(gid)['state'],'paused')
+            self.assertIn('paused by your human',rt.store.goal(gid)['error'])
+            self.assertEqual(rt.store.pending_requests('pause'),[])
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_childs_brain_does_not_stay_on_the_resident(self):
+        # #384 review P1: Brains.choose returns self.model when there is one brain, so a wait=false child on its own
+        # model left the resident on it - the resident's next turn ran on the child's cheaper brain, uncapped.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.delegate_models[child]='child-brain'
+            resident=object();rt.model=resident
+            calls=[]
+            def body(cid):
+                calls.append(cid);rt.model='child-brain'
+                return True
+            rt._tick_body=body
+            self.assertTrue(rt._tick(child))
+            self.assertIs(rt.model,resident,'the resident is back on its own brain')
+            self.assertTrue(rt._tick(gid))
+            self.assertEqual(calls,[child,gid],'a parent\'s tick is not wrapped')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_collect_settles_a_child_outside_the_write_transaction(self):
+        # #384 review P2: collect ran inside _action's write transaction, and settle writes the child's own goal
+        # row, so the nested BEGIN raised and every collect failed. It is dispatched after the transaction now.
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            rt.store.model_reply(parent,call('define_done',dict(check='the child reported')))
+            rt._action(rt.store.actions(parent)[0])
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            with rt.store.transaction():
+                rt.store.update(parent,state='waiting_children')
+                rt.store.update(child,state='completed',summary='did it')
+            rt.store.model_reply(parent,call('collect',{}))
+            rt._action(rt.store.actions(parent)[0])
+            result=[e['data']['result'] for e in rt.store.events() if e['kind']=='tool_result'
+                    and e['data'].get('name')=='collect'][-1]
+            self.assertNotIn('error',result,result)
+            self.assertEqual([c['outcome'] for c in result['children']],['completed'])
+            self.assertEqual(result['children'][0]['child'],child)
+            self.assertEqual(result['running'],[])
+        finally:rt.mail.close();rt.store.close()
 
 class Wire:
     """a fake urlopen for the Messages API: records each request, answers with SSE lines or an HTTP error"""

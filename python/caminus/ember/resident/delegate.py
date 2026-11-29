@@ -85,6 +85,31 @@ parent's diff shows it. Your parent reviews the worktree's diff, and a write out
 would not review. Keep every write where you were told to.'''
 
 
+def switched_on(rt):
+    """Whether the delegate tool is offered at all: config `delegate` is not `false`.
+
+    The key is the off switch *and* the role-model dict, and it used to be read as neither where it matters:
+    `tools()` listed the tool under `false` (a spending tool the prompt says is off), and `true` reached
+    `True.get(...)` in _brain - an AttributeError `_action` does not catch, so `tick()` marked the *parent* goal
+    `error` (#382 review, Opus 5.5 P1-2)."""
+    return rt.config.get('delegate', True) is not False
+
+
+def role_models(rt):
+    """The role models: the `delegate` key when it is a dict, {} when the key is absent or null.
+
+    Anything else is a typo - `true`, a string, a list - and is refused here naming the key, rather than
+    crashing later with an AttributeError from a call on a bool (#382 review, Opus 5.5 P1-2)."""
+    cfg = rt.config.get('delegate')
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise ValueError('delegate is %r: it is either false (no delegate tool at all) or an object naming the '
+                         'role models, e.g. {"worker_model": "..."}. Set it to one of those, or remove the key'
+                         % (cfg,))
+    return cfg
+
+
 def read_only(cmd):
     """runtime.read_only_command without the circular import (runtime imports this module)."""
     from .runtime import read_only_command
@@ -224,6 +249,30 @@ def _git_words(rest):
     return rest[:i], rest[i:]
 
 
+def _unquoted_brace(text):
+    """True when a `{` or `}` stands outside quotes in `text`, where the shell expands it.
+
+    Brace expansion makes a word this check cannot read: `cd W && touch .{.,}/evil` runs as `touch ../evil
+    ./evil`, two paths nobody wrote down, and each `.` passes every path check (#384 review P2). Inside any
+    quote the character is literal, so `awk 'BEGIN{print $1}'` is not this case - a first version of this check
+    looked at the parsed words, where shlex has already dropped the quotes, and refused every awk program (CI
+    caught it). A backslash outside quotes escapes the next character: `\\{` is literal too.
+    """
+    quote, i = '', 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            quote = '' if c == "'" else quote
+        elif c == '\\':
+            i += 1                        # the next character is literal, `\{` and (in double quotes) `\"`
+        elif c in '\'"':
+            quote = '' if quote == c else (quote or c)
+        elif not quote and c in '{}':
+            return True
+        i += 1
+    return False
+
+
 def _escaping(cmd, wt, writing=True, base=''):
     """Why a writing child's command could reach outside its worktree, or ''.
 
@@ -263,6 +312,12 @@ def _escaping(cmd, wt, writing=True, base=''):
         words = list(lex)
     except ValueError:
         return 'it cannot be parsed'
+    if _unquoted_brace(cmd):
+        # checked on the raw text, where the quotes still are: shlex drops them, so a word test refused every awk
+        # program (`awk '{print $1}'`) as well as the real case below. `cd W && touch .{.,}/evil` runs as
+        # `touch ../evil ./evil`, two paths nobody wrote down, and each `.` passes every path check.
+        return ('brace expansion makes paths this check cannot read (`.{.,}/evil` is `../evil ./evil`): quote the '
+                'word or write every path out')
     if base:
         if not _inside(wt, base):
             return '%s climbs out of the worktree' % base
@@ -472,6 +527,15 @@ def refused(name, args, row=None):
         if outside:
             return ('a writing child checkpoints paths inside its worktree (%s): %s is outside it'
                     % (wt, ', '.join(outside[:3])))
+    if write and wt and name == 'sandbox':
+        # the box mounts `folder` read-only at /work, and a named folder is resolved against the agent home (a
+        # writing child's world is its worktree): `sandbox(folder='work')` read the parent's tree, the same read
+        # `read` refuses, and the box's own /box (no folder named) is the child's scratch, so only a named folder
+        # outside the worktree is refused (#384 review P2).
+        folder = str(args.get('folder') or '')
+        if folder and not (os.path.isabs(folder) and _inside(wt, folder)):
+            return ('a writing child sandboxes in its worktree (%s): name the folder inside it, or omit the '
+                    'folder and use the box\'s own /box' % wt)
     return None
 
 
@@ -542,7 +606,7 @@ def _brain(rt, args):
     name = str(args.get('model') or '').strip()
     provider = str(args.get('provider') or '').strip() or None
     if not name:
-        name = str((rt.config.get('delegate') or {}).get(role + '_model') or '').strip()
+        name = str(role_models(rt).get(role + '_model') or '').strip()
     if not name:
         return Model(dict(rt.config)), dict(model=rt.config.get('model'),
                                             provider=rt.config.get('provider') or rt.config.get('provider_kind'))
@@ -573,6 +637,11 @@ def prepare(rt, args):
     """What start() needs that may wait or reach the network, resolved before the runtime opens its write
     transaction: the caps, the role, the permissions, the repository and the child's brain (a model from the
     catalog may need a refresh, which is a network call, and the store has one writer: #382 review)."""
+    if not switched_on(rt):
+        # the off switch, checked where the call lands as well as in tools(): a model replaying an old action, or a
+        # goal whose tool list was built before the owner flipped the key, must not spend through it (#382 review).
+        raise ValueError('delegate is off in config (delegate: false): this goal cannot start a child. Ask your '
+                         'human to set delegate to a role-model object or remove the key')
     task = str(args.get('task') or '').strip()
     done = str(args.get('done_check') or '').strip()
     if not task:
@@ -704,7 +773,7 @@ def start(rt, parent, args, prepared=None):
     if used >= limit:
         raise ValueError('this goal has %d delegate children still running (delegate_max_children): their '
                          'reports arrive first; do the rest yourself, or delegate again once one finishes' % limit)
-    child = rt.store._enqueue('', max_steps=p['max_steps'], max_seconds=p['max_seconds'], kind='delegate')
+    child = rt.store._enqueue('', max_steps=p['max_steps'], max_seconds=None, kind='delegate')
     top = base = worktree = branch = ''
     try:
         if p['permissions'] == 'write':
@@ -728,7 +797,7 @@ def start(rt, parent, args, prepared=None):
                                                       content=rt.store.stamp(child, prompt, always=True))]), child))
         rt.store.delegate_add(child, parent, p['who'].get('model') or '', p['who'].get('provider') or '',
                               p['role'], p['cap_usd'], permissions=p['permissions'], worktree=worktree,
-                              branch=branch, base=base, repo=top)
+                              branch=branch, base=base, repo=top, max_seconds=p['max_seconds'])
         rid = ''
         try:
             from . import sim
@@ -830,6 +899,13 @@ def _report(rt, row, g, outcome=None):
     return report
 
 
+def _report_gone(rt, row):
+    """The report for a row whose child goal is gone: the row still records the brain, the role, what the child
+    may do and what it spent, so its parent reads that much instead of the child vanishing from its list. `state`
+    is `gone` because there is no goal left to read a state from, and the outcome is orphaned (#384 review)."""
+    return _report(rt, row, dict(state='gone'), 'orphaned')
+
+
 def _unchanged(row):
     """True when a writing child's checkout holds nothing of its own: a clean status and HEAD still at the base.
 
@@ -871,6 +947,16 @@ def _close(rt, parent, report):
         report['worktree_removed'] = ('the child changed nothing, so its checkout and branch are gone: there is '
                                       'nothing to merge or discard')
     rt.store.delegate_done(child, report['outcome'], report)
+    try:
+        rt.store.goal(parent)
+    except ValueError:
+        # The parent's goal is gone (its session was removed): the delegates row above still closes, so the child
+        # stops being listed, but the event and the SIM observation are for a goal nothing can read. The worktree
+        # cleanup above already ran, and the row keeps the report's merge/discard commands. The brain registration
+        # still has to go with the run.
+        rt.delegate_models.pop(child, None)
+        rt.delegate_caps.pop(child, None)
+        return report
     rt.store.event('delegate_done', {k: v for k, v in report.items() if k not in ('summary', 'skipped')}, parent)
     rid = row.get('sim') or ''
     if rid:
@@ -891,16 +977,32 @@ def _close(rt, parent, report):
 
 def park(rt, parent, handle):
     """After a delegate(wait=false) call: the goal has nothing to do until its children report, so it waits
-    rather than spending turns asking whether they are done. The loop's settle wakes it."""
+    rather than spending turns asking whether they are done. The loop's settle wakes it.
+
+    Only a working goal is parked. A pause that landed between the action's dispatch and this call (a person's, or
+    the watchdog's) outranks the park and must stay a pause: moving it to `waiting_children` let settle wake it, so
+    the goal a human had just stopped resumed (#384 review)."""
     with rt.store.transaction():
-        if rt.store.goal(parent)['state'] not in ('cancelled',):
+        parked = rt.store.goal(parent)['state'] == 'working'
+        if parked:
             rt.store.update(parent, state='waiting_children')
-    rt.store.event('delegate_parked', dict(child=handle.get('child')), parent)
+    if parked:
+        rt.store.event('delegate_parked', dict(child=handle.get('child')), parent)
 
 
 def waiting(rt, parent):
     """This goal's children that are still running, oldest first."""
     return [r['child'] for r in rt.store.delegates(parent=parent, open_only=True)]
+
+
+def _parent_state(rt, parent):
+    """The parent goal's state, or None when its goal is gone (its session was removed). A child of a deleted
+    parent is an orphan, and settle must close it rather than raise `unknown goal` out of the loop on every pass
+    (#384 review)."""
+    try:
+        return rt.store.goal(parent)['state']
+    except ValueError:
+        return None
 
 
 def settle(rt):
@@ -910,8 +1012,29 @@ def settle(rt):
     moved = False
     for row in rt.store.delegates(open_only=True):
         parent = row['parent']
-        pstate = rt.store.goal(parent)['state']
-        g = rt.store.goal(row['child'])
+        pstate = _parent_state(rt, parent)
+        try:
+            g = rt.store.goal(row['child'])
+        except ValueError:
+            # The child's own goal is gone (a hand edit, or a restore that kept the delegates row): this read raised
+            # `unknown goal` out of the loop on every pass and the row stayed open forever. Nothing can run for a
+            # goal that is not there, so the row closes from what it records itself (#384 review).
+            _close(rt, parent, _report_gone(rt, row))
+            moved = True
+            continue
+        if pstate is None:
+            # The parent's goal is gone: nothing will read this child's report, and a child still runnable must
+            # not run on this process's registrations. Close the row as orphaned, the way sweep closes a
+            # leftover, without filing into a goal that no longer exists (#384 review).
+            if g['state'] in ('queued', 'working', 'waiting_model'):
+                with rt.store.transaction():
+                    rt.store.update(g['id'], state='paused',
+                                    error='its parent goal was deleted mid-delegation')
+                g = rt.store.goal(g['id'])
+            if g['state'] in ('completed', 'cancelled', 'paused', 'error'):
+                _close(rt, parent, _report(rt, row, g, None if g['state'] == 'completed' else 'orphaned'))
+                moved = True
+            continue
         if pstate in ('cancelled', 'paused', 'error'):
             if g['state'] in ('queued', 'working', 'waiting_model'):
                 with rt.store.transaction():
@@ -928,7 +1051,7 @@ def settle(rt):
     # A parent parked on its children wakes once none is running: the reports arrive as one nudge, the way peer
     # mail does, so its next turn has them in the conversation it reads.
     for parent in {r['parent'] for r in rt.store.delegates()}:
-        if rt.store.goal(parent)['state'] != 'waiting_children':
+        if _parent_state(rt, parent) != 'waiting_children':
             continue
         if rt.store.delegates(parent=parent, open_only=True):
             continue
@@ -1020,20 +1143,27 @@ def run_child(rt, parent, job):
         """True when the daemon is stopping, or the parent was cancelled, paused or failed while the child ran."""
         if daemon_stop and daemon_stop():
             return True
-        return rt.store.goal(parent)['state'] in ('cancelled', 'paused', 'error')
+        # _parent_state answers None for a parent goal that is gone (its session was removed): that is gone too,
+        # and reading it directly raised `unknown goal` out of the child's own run, before `_close` could file the
+        # report, leaving the child runnable until the next settle (#384 review P2).
+        return _parent_state(rt, parent) in ('cancelled', 'paused', 'error', None)
 
     try:
         rt.run(target=child, stop=parent_gone)
         g = rt.store.goal(child)
-        pstate = rt.store.goal(parent)['state']
+        # A parent goal that is gone reads like a stopped parent here: `_parent_state` answers None for it, where
+        # the direct read raised `unknown goal` out of this call before `_close` filed anything, so the wait=true
+        # call aborted and left the child runnable until a later settle (#384 review P2).
+        pstate = _parent_state(rt, parent)
         outcome = None
-        if pstate in ('cancelled', 'paused', 'error') and g['state'] in ('working', 'queued', 'waiting_model'):
+        if pstate in (None, 'cancelled', 'paused', 'error') and g['state'] in ('working', 'queued', 'waiting_model'):
             # parent_gone() ended the loop, so the child's own state does not say why it stopped. Named here, and
             # reported incomplete: the report used to read 'capped' off the word 'delegate' in the generic error
             # text below, telling the parent a spend limit ended a child its own pause had ended (#384 review).
             state = 'cancelled' if pstate == 'cancelled' else 'paused'
-            error = ('its parent was cancelled while it ran' if pstate == 'cancelled'
-                     else 'its parent stopped (%s) while it ran' % pstate)
+            error = ('its parent was cancelled while it ran' if pstate == 'cancelled' else
+                     'its parent goal was deleted while it ran' if pstate is None else
+                     'its parent stopped (%s) while it ran' % pstate)
             with rt.store.transaction():
                 rt.store.update(child, state=state, error=error)
             g, outcome = rt.store.goal(child), 'incomplete'
@@ -1049,6 +1179,31 @@ def run_child(rt, parent, job):
     finally:
         rt._stop = daemon_stop
         rt.model = resident_model
+
+
+def clock(rt, gid, g):
+    """Start a child's time cap at its first turn, and return the goal row to read on.
+
+    The enqueue sets no deadline for a child: a child queued behind another goal may wait minutes before it first
+    runs, and a deadline counted from the enqueue would pause it before its first turn and report `capped` - a
+    spend cap its parent never set (#384 review, P1). The cap the parent asked for lives on the delegates row
+    (max_seconds); here, at the first tick, the child's deadline becomes now + max_seconds, lowered to its
+    parent's own remaining deadline (a child never outlives its parent's budget)."""
+    row = rt.store.delegate(gid) or {}
+    secs, deadline = row.get('max_seconds'), g.get('deadline')
+    if not secs or deadline is not None:
+        return g
+    with rt.store.transaction():
+        now = rt.store.goal(gid)               # re-read inside the transaction: another writer settled it first?
+        if now['deadline'] is not None:
+            return now
+        parent = rt.store.goal(row['parent']) if row.get('parent') else None
+        end = time.time() + float(secs)
+        if parent and parent.get('deadline'):
+            end = min(end, parent['deadline'])
+        rt.store.update(gid, deadline=end)
+    rt.store.event('delegate_clock', dict(max_seconds=float(secs), deadline=end), gid)
+    return rt.store.goal(gid)
 
 
 def capped(rt, gid):
@@ -1093,7 +1248,15 @@ def sweep(rt):
     for row in rt.store.delegates(open_only=True):
         if row['child'] in (getattr(rt, 'delegate_caps', None) or ()):
             continue                      # running in this process now
-        g = rt.store.goal(row['child'])
+        try:
+            g = rt.store.goal(row['child'])
+        except ValueError:
+            # The child's own goal is gone (a hand edit, or a restore that kept the delegates row): this read
+            # raised `unknown goal` out of Runtime.run before any pass, so the daemon failed to start on every
+            # restart and never reached `settle`, which is what closes this row. Close it from the row itself
+            # (#384 review P1).
+            _close(rt, row['parent'], _report_gone(rt, row))
+            continue
         orphaned = False
         if g['state'] in ('queued', 'working', 'waiting_model'):
             with rt.store.transaction():
