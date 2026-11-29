@@ -1180,6 +1180,27 @@ check(mech({'base_config': {'sim': True}}, [argparse.Namespace(checkout=Path('/a
 check(mech({}, [argparse.Namespace(checkout=Path('/a')), argparse.Namespace(checkout=Path('/a'))])
       == '(none: the two arms are identical)',
       'propose: a difference nothing produced says so rather than naming no flag')
+# `--base-checkout X` alone means "X is the baseline, the proposal is applied to THIS checkout": the two defaults are
+# independent. Both arms used to fall back to base_path, so base and arm both ran X, the plan printed two identical
+# paths, every guard passed, and the record was closed with a verdict about a tree the proposal never touched
+# (#385 review P2). The arm fallback must be runner.REPO, not the base checkout.
+for _n in ('p2-base-only', 'p2-base-only-arm'):
+    _d = S / _n / 'python/caminus/ember/resident'
+    _d.mkdir(parents=True, exist_ok=True)
+    (_d / 'cli.py').write_text('print(1)\n')
+_p2 = proposal.arms_from_proposal({'config': {'sim': False}}, base_checkout=str(S / 'p2-base-only'))
+check([a.name for a in _p2] == ['base', 'arm']
+      and Path(_p2[0].checkout) == (S / 'p2-base-only').resolve()
+      and Path(_p2[1].checkout) == runner.REPO,
+      f'propose: --base-checkout alone leaves the arm on this checkout ({[str(a.checkout) for a in _p2]})')
+check(proposal.arm_mechanism({'config': {'sim': False}}, _p2).startswith('--arm-checkout'),
+      f'propose: --base-checkout alone is named as a checkout difference, not as --config '
+      f'({proposal.arm_mechanism({"config": {"sim": False}}, _p2)!r})')
+_p2b = proposal.arms_from_proposal({'config': {'sim': False}}, base_checkout=str(S / 'p2-base-only'),
+                                   arm_checkout=str(S / 'p2-base-only-arm'))
+check(Path(_p2b[0].checkout) == (S / 'p2-base-only').resolve()
+      and Path(_p2b[1].checkout) == (S / 'p2-base-only-arm').resolve(),
+      f'propose: both checkouts given run one each ({[str(a.checkout) for a in _p2b]})')
 
 # ---- scratch hygiene
 # rev-muse P2 on #385: the checks drive real runs into --scratch and a previous run leaves results,

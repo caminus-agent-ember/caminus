@@ -172,12 +172,20 @@ def write_observation(home, rid, observed, eval_context='', prediction_error='',
 
 
 def arms_from_proposal(prop, base_checkout=None, arm_checkout=None):
-    """Two arms from one record: `base` runs now, `arm` has the proposal applied."""
+    """Two arms from one record: `base` runs now, `arm` has the proposal applied.
+
+    The defaults are independent: `--base-checkout X` alone means "X is the baseline, the arm is this checkout", as
+    `--arm-checkout`'s own help says. Both arms used to fall back to `base_path`, so `--base-checkout X` with no
+    `--arm-checkout` ran the proposal against X in both arms: the plan still printed two identical paths and every
+    guard passed, and `sim.observe` recorded a verdict about a tree the proposal was never applied to (#385 review
+    P2). `checkout` is therefore only the one path when the two names resolve to the same directory.
+    """
     base_path = base_checkout or runner.REPO
-    if arm_checkout and Path(arm_checkout).expanduser().resolve() != Path(base_path).expanduser().resolve():
+    arm_path = arm_checkout or runner.REPO
+    if Path(arm_path).expanduser().resolve() != Path(base_path).expanduser().resolve():
         return [runner.Arm('base', base_path, prop.get('base_config'), prop.get('base_env')),
-                runner.Arm('arm', arm_checkout, prop.get('config'), prop.get('env'))]
-    checkout = arm_checkout or base_path
+                runner.Arm('arm', arm_path, prop.get('config'), prop.get('env'))]
+    checkout = arm_path
     base = runner.Arm('base', checkout, prop.get('base_config'), prop.get('base_env'))
     arm = runner.Arm('arm', checkout, prop.get('config'), prop.get('env'))
     if base.config == arm.config and base.env == arm.env:
