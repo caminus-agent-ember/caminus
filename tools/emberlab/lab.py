@@ -75,7 +75,8 @@ def cmd_run(a):
             | {i for i, c in report_mod.counted_errors(report_mod.load(out)).items() if c}
             if not a.rerun else set())
     todo = [r for r in runs if r['id'] not in done]
-    paid = [b.label() for b in bs if b.paid]
+    # an arm's own config can carry a billed brain too, and `run` has no --approve-paid to ask for: name it here
+    paid = [b.label() for b in list(bs) + carried if getattr(b, 'paid', False)]
     print(f'{len(runs)} runs ({len(todo)} to do) on the {host_kind} host: suite {suite["name"]}, '
           f'brains {", ".join(b.label() for b in bs)}, arms {", ".join(a_.name for a_ in arms)}'
           + (f'; billed through the relay: {", ".join(paid)}' if paid else ''), flush=True)
