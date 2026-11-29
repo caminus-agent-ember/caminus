@@ -744,6 +744,10 @@ def check(rt, gid, text, cfg=None, due=True):
         rt.store.event('language_drift', dict(script=script, scripts=dict(detail['scripts']),
                                               language=who['name'], share=round(share, 3),
                                               brain=sim.brain(sim.serving(rt, cfg)), nudged=nudge), gid)
+        # The log took the event, so it is the cadence again: a count left from an earlier failure would
+        # otherwise suppress a nudge the log says is due. (The write is what a lock refuses, so this, not the
+        # reads above, is where a recovered store is recognised.)
+        rt.__dict__.get('_drift_error_nudge', {}).pop(gid, None)
     except sqlite3.Error as e:
         # A locked db or a schema drift here raises inside runtime._tick right after the reply was recorded and
         # before the inbox write, so the turn died mid-tool-call; owner() above already treats an unreadable store
@@ -758,9 +762,19 @@ def check(rt, gid, text, cfg=None, due=True):
             pass
         # The cadence is unknown now, but the drift is not: a turn that is due gets the nudge anyway. The caller
         # writes the inbox row in its own transaction, so one failed read or insert need not cost the nudge too,
-        # and an unnudged real drift is the silent failure this check exists to prevent. A failure
-        # that repeats nudges again: a repeated correct nudge is visible and costs a turn, a lost one costs none.
-        return _reply_in(who['name'], detail, who['source']) if due else ''
+        # and an unnudged real drift is the silent failure this check exists to prevent.
+        #
+        # A store that STAYS unreadable used to nudge on every drifting reply, so a long lock spent one turn per
+        # reply on the same note with nothing to say it was the same one. The log is the thing that is failing,
+        # so the count of consecutive failures has to live in the process: the first failure nudges, then every
+        # DRIFT_EVERY-th one, the same interval the readable log gives. The first check that reads the log again
+        # clears the count, so a recovered store resumes the log's own cadence rather than a stale one.
+        if not due:
+            return ''
+        failed = rt.__dict__.setdefault('_drift_error_nudge', {})
+        n = failed.get(gid, 0)
+        failed[gid] = n + 1
+        return _reply_in(who['name'], detail, who['source']) if n % DRIFT_EVERY == 0 else ''
     if not nudge:
         return ''
     return _reply_in(who['name'], detail, who['source'])

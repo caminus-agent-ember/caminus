@@ -3765,17 +3765,22 @@ for line in sys.stdin:
         try:
             gid=real.enqueue('Open the pull request against ember-next.')
             rt.store=types.SimpleNamespace(db=types.SimpleNamespace(execute=boom),event=boom)
-            # a failed read or insert is still no exception, and it is no lost nudge either: the cadence
-            # is unknowable, but the drift is real and the caller writes the inbox row itself
+            # a failed read or insert is still no exception, and the first one is no lost nudge either: the
+            # cadence is unknowable, but the drift is real and the caller writes the inbox row itself
             self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'a locked store is still a nudge')
             rt.store=types.SimpleNamespace(db=real.db,event=boom)   # (the queries read, the insert is refused)
-            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'a refused insert is still a nudge')
+            # inside the interval a second failure is suppressed: the store may stay locked for a hundred
+            # replies, and the same note every one of them spent a turn each (backoff below)
+            self.assertEqual(language.check(rt,gid,zh),'',
+                             'a second failure in the interval does not nudge again')
             rt.store=real
             self.assertEqual([r[0] for r in real.db.execute(
                 "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
                 'neither failed call wrote an event')
             self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),
                           'the next turn with a working store detects the drift again')
+            self.assertIsNone(rt.__dict__.get('_drift_error_nudge',{}).get(gid),
+                              'the log took an event, so it is the cadence again')
         finally:
             rt.store=real
             rt.mail.close();rt.store.close()
@@ -3811,6 +3816,45 @@ for line in sys.stdin:
             self.assertEqual([r[0] for r in real.db.execute(
                 "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
                 'no drift event was invented')
+        finally:
+            rt.store=real
+            rt.mail.close();rt.store.close()
+
+    def test_a_store_that_stays_locked_nudges_on_the_interval_not_on_every_reply(self):
+        # The drift check treats an unreadable store as "cadence unknowable, so nudge the due turn": a lost nudge
+        # is the silent failure the check exists to prevent. But a store that stays locked (a long holder, a
+        # damaged file) then nudges on every drifting reply, and the same one-line note spends a turn each time.
+        # The count of consecutive failures has to live in the process, because the log is what is failing. The
+        # first failure still nudges, then every DRIFT_EVERY-th, the interval the readable log gives; the first
+        # event the log accepts clears the count, so a recovered store is back on the log's own cadence.
+        import sqlite3
+        import types
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        real=rt.store
+        def boom(*a,**k):
+            raise sqlite3.Error('database is locked')
+        try:
+            gid=real.enqueue('Open the pull request against ember-next.')
+            # the reads work, the two writes (the drift event and its error record) are refused: the shape a
+            # locked store has in WAL mode, where a reader keeps reading while the writer holds the lock
+            rt.store=types.SimpleNamespace(db=real.db,event=boom)
+            got=['nudge' if language.check(rt,gid,zh) else 'quiet' for _ in range(2*language.DRIFT_EVERY)]
+            self.assertEqual(got,['nudge']+['quiet']*(language.DRIFT_EVERY-1)+['nudge']+['quiet']*(language.DRIFT_EVERY-1),
+                             'one nudge per interval while the store refuses the write, not one per reply')
+            self.assertEqual(rt.__dict__['_drift_error_nudge'][gid],2*language.DRIFT_EVERY,
+                             'the process kept count of the replies the failing store could not record')
+            rt.store=real
+            # the log has no `nudged` drift at all (the failing store wrote none), so its own cadence says due:
+            # the answer now comes from the log, not from the count the failures left behind
+            self.assertTrue(language.check(rt,gid,zh),
+                            'the recovered store answers from its log, and no nudged drift is recorded there yet')
+            self.assertNotIn(gid,rt.__dict__['_drift_error_nudge'],
+                             'the count is gone, not left to suppress the next due nudge')
+            rt.store=types.SimpleNamespace(db=real.db,event=boom)
+            self.assertTrue(language.check(rt,gid,zh),
+                            'a new run of failures nudges at once: the count restarted')
         finally:
             rt.store=real
             rt.mail.close();rt.store.close()
@@ -10388,6 +10432,60 @@ for line in sys.stdin:
         self.assertEqual(len(stores),4)
         for cols in stores:
             self.assertTrue({'kind','source'}<=cols,'the columns the migration adds are there')
+
+    def test_rows_filed_before_the_source_column_are_labelled_by_their_text_shape(self):
+        # `source` was added with `NOT NULL DEFAULT ''`, and `''` means the human; so every inbox row and steer
+        # written before the column existed read as the owner's words from the moment it appeared. In a
+        # pre-column database a `[gate]` note or a peer's mail then reset the plain-text pause (`_answering`
+        # reads `human=any(from_human(...))`), restated under the human's heading in a compaction, and were
+        # counted by the judge as steers. `HUMAN_ROWS` already keeps the two shapes for its own two queries;
+        # the migration now writes the same answer into the column, once, so every reader agrees.
+        #
+        # The backfill runs only in the opener that ADDED the column. A row the human writes afterwards that
+        # starts with `[` (a pasted log line) keeps `''` -- the documented limit of the shape rule -- and it
+        # must not be relabelled by a later open, which is the second half of this test.
+        import sqlite3
+        from caminus.ember.resident.store import PEER_PREFIX, from_human
+        home=self.home/'legacysource';home.mkdir()
+        db=sqlite3.connect(home/'agent.sqlite3')
+        db.executescript("""
+          CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,
+            messages TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', steps INTEGER NOT NULL DEFAULT 0, step_limit INTEGER,
+            deadline REAL, created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE TABLE inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL,
+            text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL);
+          CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, goal TEXT,
+            kind TEXT NOT NULL, data TEXT NOT NULL);""")
+        peer=PEER_PREFIX+chr(10)+'{"from": "peer-1", "text": "a peer goal"}'
+        for text in ('please use tabs', "[gate] the done check's gate fails now", peer, '[scheduled wake-up] '):
+            db.execute('INSERT INTO inbox(goal,text) VALUES(?,?)', ('g1', text))
+        for text in ('please use tabs', '[gate] the gate fails now', peer):
+            db.execute('INSERT INTO steers(goal,text,ts) VALUES(?,?,?)', ('g1', text, 1.0))
+        db.commit();db.close()
+        s=Store(home)
+        try:
+            inbox=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM inbox ORDER BY id')]
+            steers=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM steers ORDER BY id')]
+            self.assertEqual([src for _,src in inbox],['','harness','peer','harness'],
+                             'a harness note is the harness, a peer is a peer, the human stays the human')
+            self.assertEqual([src for _,src in steers],['','harness','peer'])
+            self.assertTrue(from_human(inbox[0][1]),"the human's own row is still theirs")
+            # the human's pasted-log row written now: a later open must not touch it
+            s.db.execute("INSERT INTO inbox(goal,text) VALUES(?,?)",('g1','[2026-11-28] build failed: see log'))
+        finally:
+            s.close()
+        again=Store(home)
+        try:
+            row=again.db.execute("SELECT source FROM inbox WHERE text LIKE '[2026-11-28]%'").fetchone()
+            self.assertEqual(row['source'],'','a row the human wrote after the migration keeps the column default')
+            # and the rows the first open labelled are not re-derived (nor un-derived) on every start
+            self.assertEqual([r[0] for r in again.db.execute(
+                "SELECT COUNT(*) FROM inbox WHERE source='harness'")],[2],
+                'the two `[`-shaped rows stay labelled, and the human\'s pasted-log row is not added to them')
+        finally:
+            again.close()
 
     def test_a_store_opened_while_another_holds_the_write_lock_waits_for_it(self):
         # the second half: `BEGIN IMMEDIATE` around the migration serializes the ALTERs, and

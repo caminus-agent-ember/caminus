@@ -286,6 +286,8 @@ class Store:
                 have = {r['name'] for r in self.db.execute('PRAGMA table_info(' + table + ')')}
                 if have and name not in have:
                     self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + decl)
+                    if name == 'source':
+                        self._label_old_rows(table)
             have = {r['name'] for r in self.db.execute('PRAGMA table_info(failures)')}
             if have and 'last_error' not in have:
                 self.db.execute('ALTER TABLE failures ADD COLUMN last_error TEXT')
@@ -303,6 +305,27 @@ class Store:
                     if text:
                         self.db.execute('INSERT INTO history_fts(rowid,text,goal,kind,seq) VALUES(?,?,?,?,?)',
                                         (r['seq'], text, r['goal'], r['kind'], r['seq']))
+
+    def _label_old_rows(self, table):
+        """Give the rows filed before `source` existed the label their text shape has always carried.
+
+        `''` means the human, and every row written before the column existed took the column's default, so a
+        harness note or a peer's mail from an older database read as the owner's words: the compaction restated
+        it under the human's heading, the judge counted it as a steer, and `_answering` let it reset the
+        plain-text pause. `HUMAN_ROWS` already keeps the two shapes for its own queries; this writes the same
+        answer into the column so every reader agrees (`from_human` takes only `source`).
+
+        The two shapes are the ones the pre-column writers used: every harness note started with `[` (`[gate]`,
+        `[scheduled wake-up]`, `[advisor]`, `[harness]`, `[answer to your ...]`), and `mail.py` opens a peer's
+        text with `PEER_PREFIX`. Everything else stays `''`, which is what it was: the human's.
+
+        Only the opener that ADDED the column backfills. Running it on every open would relabel a human row
+        written since, whose text happens to start with `[` (a pasted log line): the same limit `HUMAN_ROWS`
+        documents, but here it would be permanent and would spread to every later reader.
+        """
+        self.db.execute("UPDATE " + table + " SET source='harness' WHERE source='' AND substr(text,1,1)='['")
+        self.db.execute("UPDATE " + table + " SET source='peer' WHERE source='' AND substr(text,1,?)=?",
+                        (len(PEER_PREFIX), PEER_PREFIX))
 
     def update(self, gid, **fields):
         allowed = {'state', 'messages', 'summary', 'error', 'steps', 'step_limit', 'deadline',
