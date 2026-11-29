@@ -54,10 +54,13 @@ def cmd_run(a):
     # an `openai:URL` brain with no `#MODEL` labels itself `?@URL` until its endpoint is asked, and that label is
     # in every run id and in plan.json: ask first, so both name the model that answers (#385 review P2)
     brains_mod.resolve_all(bs)
-    host_kind = hosts_mod.kind(a.host, bs)
+    # `runner.execute` merges each arm's config into the run's config.json, so an arm can select a real model that
+    # `--brain` did not: the host choice and the refusal read the arm configs too (#385 review, Opus P1)
+    carried = proposal_mod.carried_brains(*((f'arm {x.name}', x.config) for x in arms))
+    host_kind = hosts_mod.kind(a.host, list(bs) + carried)
     # one rule for both commands (hosts.local_refusal), so `run` and `propose` cannot answer the same command line
     # two ways (#385 review)
-    why = hosts_mod.local_refusal(a.host, bs, unsafe_local=a.unsafe_local)
+    why = hosts_mod.local_refusal(a.host, list(bs) + carried, unsafe_local=a.unsafe_local)
     if why:
         raise SystemExit(why)
     out = Path(a.out).resolve()

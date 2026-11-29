@@ -34,6 +34,7 @@ import os
 import sqlite3
 import sys
 import time
+import urllib.parse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -477,21 +478,84 @@ def claim_lock(arms_file):
     return fd, ''
 
 
-def approval_missing(a, brains):
+# the config keys that choose *which* brain runs: an arm is built from one `--brain` spec, but `runner.execute`
+# merges `{**brain.config(), **arm.config}` into the run's config.json, so a `--config` carrying any of these selects a
+# different (or a second) model than the one the plan named (#385 review, Opus P1)
+_BRAIN_KEYS = ('model', 'endpoint', 'provider', 'provider_kind', 'api', 'relay', 'api_key_env', 'advisor',
+               'fallback', 'fallbacks', 'providers', 'compaction_model', 'judge_model')
+_LOOPBACK = ('127.0.0.1', 'localhost', '::1')
+_OPENCODE = ('opencode-go',)     # catalog.OPENCODE: a relay on loopback that bills all the same
+
+
+class Carried:
+    """A brain a `--config` selects, classified the way `brains.Brain.real`/`.paid` classify a `--brain` spec."""
+
+    def __init__(self, source, keys, real, paid):
+        self.source, self.keys, self.real, self.paid = source, list(keys), real, paid
+
+    def label(self):
+        return f'{self.source} ({", ".join(self.keys)})'
+
+
+def _carried_paid(cfg):
+    """Whether the brain a config selects bills, by the same rule the resident uses (model.is_remote)."""
+    endpoint = cfg.get('endpoint')
+    if isinstance(endpoint, str) and endpoint:
+        try:
+            host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
+        except ValueError:
+            return True                      # not a URL this can read: assume the cautious answer
+        if host in _LOOPBACK and not cfg.get('relay') and cfg.get('provider_kind') not in _OPENCODE:
+            return False                     # the owner's own server on this machine, no relay: nothing bills
+        return True
+    # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may be
+    # anywhere): both gates, as the review asked - "real and paid unless shown otherwise"
+    return any(k in cfg for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
+
+
+def carried_brains(*named):
+    """Brains a config override selects, classified like a `--brain` spec; each `named` is (label, dict).
+
+    `runner.execute` merges the arm's config over the brain's into the run's config.json (`:264`), and the resident
+    reads `model`, `endpoint`, `api`, `relay`, `advisor` and `fallbacks` from there, so `--config '{"endpoint":
+    "http://127.0.0.1:PORT", "relay": true}'` beside `--brain scripted:solve` started a real, billed model on the
+    local host while the plan printed "approvals: none" (#385 review, Opus P1). The gate and the plan classify these
+    now, and both gates apply: a config carrying a real brain makes the host `agent` (or needs `--unsafe-local`), and
+    one carrying a billed brain needs `--approve-paid`.
+
+    An `--env` cannot select a brain: the resident reads `api_key_env` from config and looks that name up in its
+    environment (`model.is_remote`/`Model._key`), so a value there only feeds the brain the config or `init` already
+    chose. It is skipped here rather than guessed at - and its keys are still named in the plan.
+    """
+    out = []
+    for label, cfg in named:
+        if not isinstance(cfg, dict) or not cfg:
+            continue
+        keys = [k for k in _BRAIN_KEYS if k in cfg]
+        if keys:
+            out.append(Carried(label, keys, True, _carried_paid(cfg)))
+    return out
+
+
+def approval_missing(a, brains, carried=()):
     """What the owner still has to allow before this run starts: the plan alone never starts one.
 
     The local-host rule is `hosts.local_refusal`, the same function `lab.py run` calls: a second copy of the rule here
     answered the same command line differently (#385 review), so both commands call it and neither can drift. A flag
     that is not on the command line is read with getattr, so a caller building the namespace by hand (a test,
     `lab.py run`) does not have to add it.
+
+    `carried` is what `carried_brains` found in `--config`: a plan that named only `--brain` answered for a brain the
+    run would not use (#385 review, Opus P1).
     """
-    paid = [b.label() for b in brains if getattr(b, 'paid', False)]
+    mixed = list(brains) + list(carried)
+    paid = [b.label() for b in mixed if getattr(b, 'paid', False)]
     missing = []
     if paid and not getattr(a, 'approve_paid', False):
         missing.append("--approve-paid (billed through the owner's relay: " + ', '.join(paid) + ')')
-    why = hosts_mod.local_refusal(a.host, brains, unsafe_local=getattr(a, 'unsafe_local', False))
+    why = hosts_mod.local_refusal(a.host, mixed, unsafe_local=getattr(a, 'unsafe_local', False))
     if why:
-        real = [b.label() for b in brains if getattr(b, 'real', False)]
+        real = [b.label() for b in mixed if getattr(b, 'real', False)]
         missing.append('--unsafe-local (a real model runs as you on the local host: ' + ', '.join(real) + ')')
     return missing
 
@@ -520,7 +584,7 @@ def suite_line(suite, tasks, repeats, suite_digest=None):
 
 
 def plan_md(prop, suite, brains, arms, repeats, out, tasks, host=None, timeout=None, unlocked='', approvals=None,
-            suite_digest=None):
+            suite_digest=None, carried=()):
     """The plan the owner reads before anything runs, and the one thing that names everything that will run.
 
     The host decides where a real model runs (as the user, or on the agent account) and the timeout is how long one
@@ -529,11 +593,11 @@ def plan_md(prop, suite, brains, arms, repeats, out, tasks, host=None, timeout=N
     approval flags are printed as given, so a plan names the permission a run holds rather than just that it holds
     one (#385 review P2).
     """
-    paid = [b.label() for b in brains if getattr(b, 'paid', False)]
-    real = [b.label() for b in brains if getattr(b, 'real', False)]
+    paid = [b.label() for b in list(brains) + list(carried) if getattr(b, 'paid', False)]
+    real = [b.label() for b in list(brains) + list(carried) if getattr(b, 'real', False)]
     unresolved = [b.label() for b in brains if b.label().startswith('?@')]
     runs = len(arms) * len(brains) * tasks * max(1, repeats)
-    host = host or hosts_mod.kind(None, brains)
+    host = host or hosts_mod.kind(None, list(brains) + list(carried))
     timeout = suite.get('timeout', 1500) if timeout is None else timeout
     lines = [f"proposal {prop['id']} · {prop.get('problem_group') or 'unclassified'}", '',
              f"- change: {(prop.get('change') or '').strip()[:400]}",
@@ -544,12 +608,22 @@ def plan_md(prop, suite, brains, arms, repeats, out, tasks, host=None, timeout=N
                                     if host == 'local' and real else ''),
              f"- timeout: {timeout}s per goal",
              '- approvals: ' + (', '.join(approvals) if approvals else
+                                'none (a model is still selected by --config: see below)'
+                                if any(c.real or c.paid for c in carried) else
                                 'none (nothing billed, no real model runs as you)'),
              f"- brains: {', '.join(b.label() for b in brains)}"
              + (' (?@ is asked for its model when the run starts: a dry run asks no endpoint)' if unresolved else ''),
              f"- arms: {', '.join(a.name + ' @ ' + str(a.checkout) + ' ' + a.commit for a in arms)}",
              f"- difference: {arm_mechanism(prop, arms)}",
-             f"- runs: {runs} in {out}",
+             f"- runs: {runs} in {out}"]
+    if carried:
+        # the keys, never an env or `api` value: a plan that named only `--brain` left the brain the config selects
+        # out of its own account of what bills and what runs as the owner (#385 review, Opus P1)
+        lines.append('- config selects: ' + '; '.join(c.label() for c in carried) +
+                     (' (real model' if any(c.real for c in carried) else '')
+                     + ('; billed' if any(c.paid for c in carried) else '')
+                     + (')' if any(c.real or c.paid for c in carried) else ''))
+    lines += [
              '- verdict: an arm is better only if it is better across the board (report.compare)']
     if paid:
         lines.append(f"- **billed through the owner's relay: {', '.join(paid)}** (the relay's daily cap is the guard)")
@@ -651,12 +725,16 @@ def cmd_propose(a, run, run_defaults=None):
     # one read of the suite's bytes, used for the printed plan and for the folder's identity: hashing twice could
     # name a digest the printed plan does not show if the suite changed in between (it is the identity, not a label)
     suite_digest = runner.suite_sha(suite)
+    # `runner.execute` merges {**brain.config(), **arm.config} into the run's config.json, so a `--config` can name a
+    # different brain than `--brain` did: classify it with the brains before the plan says "approvals: none" (#385
+    # review, Opus P1). `--env` cannot select a brain (see carried_brains), so only the config dicts are read.
+    carried = carried_brains(('--config', prop.get('config')), ('--base-config', prop.get('base_config')))
     plan_text = plan_md(prop, suite, brains, arms, a.repeats, out, len(tasks),
-                        host=hosts_mod.kind(a.host, brains), timeout=suite.get('timeout', 1500),
+                        host=hosts_mod.kind(a.host, list(brains) + carried), timeout=suite.get('timeout', 1500),
                         unlocked=' or '.join(f for f in approvals or () if f != '--approve-paid'),
-                        approvals=approvals, suite_digest=suite_digest)
+                        approvals=approvals, suite_digest=suite_digest, carried=carried)
     print(plan_text, flush=True)
-    missing = approval_missing(a, brains)
+    missing = approval_missing(a, brains, carried)
     # a dry run's whole promise is the plan: it creates nothing and starts nothing, so a missing approval is a line
     # about what a real run would need, not the command's exit status (#385 review P2)
     if a.dry_run:
