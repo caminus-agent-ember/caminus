@@ -603,8 +603,9 @@ def plan_md(prop, suite, brains, arms, repeats, out, tasks, host=None, timeout=N
              f"- change: {(prop.get('change') or '').strip()[:400]}",
              f"- predicted: {(prop.get('predicted') or '').strip()[:400]}",
              suite_line(suite, tasks, repeats, suite_digest),
-             f"- host: {host}" + (' (a real model runs as you here: '
-                                    + (unlocked or '--unsafe-local') + ')'
+             f"- host: {host}" + (' (a real model runs as you here: ' + unlocked + ')'
+                                    if host == 'local' and real and unlocked else
+                                    ' (a real model would run as you here: needs --unsafe-local)'
                                     if host == 'local' and real else ''),
              f"- timeout: {timeout}s per goal",
              '- approvals: ' + (', '.join(approvals) if approvals else
