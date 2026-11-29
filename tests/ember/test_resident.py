@@ -3531,6 +3531,23 @@ for line in sys.stdin:
             self.assertIn('delegate',[t['function']['name'] for t in rt.tools])
             self.assertEqual(delegate.role_models(rt),dict(worker_model='a-cheap-one'),
                              'the next child reads the new role model')
+            # the policy caps are read from the same config at every call, so a running daemon has to take a
+            # lowered cap too (the review named these alongside the switch: `delegate_usd` and
+            # `delegate_max_children` were just as invisible to it, and an owner lowering a cap on a run that
+            # was already spending saw nothing change until a restart)
+            self.assertEqual(delegate._money(rt,'delegate_usd'),0.50,'the default before the edit')
+            self.assertEqual(delegate._limit(rt,'delegate_max_children'),4)
+            conf['delegate_usd']=0.10;conf['delegate_max_children']=1
+            atomic_json(self.home/'config.json',conf);rt._follow_config()
+            self.assertEqual(delegate._money(rt,'delegate_usd'),0.10,
+                             'the lowered cap reaches the running daemon')
+            self.assertEqual(delegate._limit(rt,'delegate_max_children'),1)
+            # removing a cap is the default again, not the value the old config left behind
+            for k in ('delegate_usd','delegate_max_children'):
+                del conf[k]
+            atomic_json(self.home/'config.json',conf);rt._follow_config()
+            self.assertEqual(delegate._money(rt,'delegate_usd'),0.50,'a removed cap is the default again')
+            self.assertEqual(delegate._limit(rt,'delegate_max_children'),4)
         finally:rt.mail.close();rt.store.close()
 
     def test_the_delegate_switch_on_is_not_a_role_model_dict(self):

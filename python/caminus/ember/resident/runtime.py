@@ -2763,6 +2763,11 @@ class Runtime:
     MODEL_KEYS = ('model', 'endpoint', 'api', 'context', 'context_cap', 'max_tokens', 'effort', 'thinking', 'relay',
                   'prices', 'provider', 'provider_kind', 'api_key_env', 'temperature', 'top_p', 'top_k', 'min_p',
                   'presence_penalty', 'model_variants', 'efforts', 'max_tokens_auto', 'vision')   # (a /model takes effect whole)
+    # the delegate policy caps: delegate._limit/_money read them from self.config at every call, so a running
+    # daemon has to take a lowered cap the same way it takes a new model (#382 review, P3: the review named
+    # `delegate_usd` and `delegate_max_children` alongside the off switch, and all of them waited for a restart)
+    POLICY_KEYS = ('delegate_usd', 'delegate_total_usd', 'delegate_max_children', 'delegate_max_steps',
+                   'delegate_max_seconds')
 
     def _stamp(self):
         try:
@@ -2786,8 +2791,11 @@ class Runtime:
         for k in self.MODEL_KEYS:
             if k not in fresh:
                 self.config.pop(k, None)
-        for k in ('question_timeout', 'question_away_max', 'judge_model', 'sim', 'delegate'):
+        for k in ('question_timeout', 'question_away_max', 'judge_model', 'sim', 'delegate') + self.POLICY_KEYS:
             if k in fresh:
+                # the policy caps are a running daemon's too (P3: `delegate: false` was the reported one, but
+                # `delegate_usd` and `delegate_max_children` were read by _money/_limit from this same dict, so an
+                # owner who lowered a cap for a run that was already spending it saw nothing change until restart)
                 if k in ('sim', 'delegate') and (bool(fresh[k]) != bool(self.config.get(k, True))
                                                  or type(fresh[k]) is not type(self.config.get(k, True))):
                     # a session switched off is not offered its tool, and an on one is; `delegate` also gates the
@@ -2799,6 +2807,9 @@ class Runtime:
             elif k in ('sim', 'delegate') and k in self.config:
                 self.config.pop(k, None)      # removed from the file: back to the default (on)
                 self._tools = None
+            elif k in self.POLICY_KEYS and k in self.config:
+                # a cap removed from the file is the default again, not the value the old config left here
+                self.config.pop(k, None)
         for k in ('eyes', 'providers'):           # (`agent eyes` / `agent provider` take effect at the next image read)
             if k in fresh:
                 self.config[k] = fresh[k]
