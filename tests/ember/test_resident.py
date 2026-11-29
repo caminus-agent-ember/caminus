@@ -5104,6 +5104,9 @@ for line in sys.stdin:
         # Meta's list: ids only (its Model object has id, object, created, owned_by)
         'http://relay/meta/v1/models': dict(object='list',data=[dict(id=i,object='model',created=1,owned_by='meta') for i in
                                                                 ('muse-ember-1.0','muse-spark-1.3','muse-spark-1.3-contributor','muse-image-1.0')]),
+        # a plain OpenAI-compatible provider: no reasoning_effort tag, so its entries list no effort levels at all
+        'http://relay/plain/v1/models': dict(object='list',data=[
+            dict(id='plain-chat-1',object='model',created=1,owned_by='plain')]),
         'http://127.0.0.1:8092/v1/models': dict(data=[dict(id='k3-coder')]),
         'http://127.0.0.1:8092/props': dict(n_ctx=1048576),
         # a llama-server with a vision projector says so in /props (caminus serve says false)
@@ -5189,6 +5192,42 @@ for line in sys.stdin:
             self.assertNotIn('vision',rt.model.config,'leaving a brain that sees takes images away at the next turn')
             self.assertIn('model_switched',[e['kind'] for e in rt.store.events()])
             self.assertAlmostEqual(price('zai-org/GLM-5.2',dict(prompt_tokens=1_000_000,completion_tokens=1_000_000)),2.8)
+        finally:rt.mail.close();rt.store.close()
+
+    def test_model_to_a_plain_brain_clears_the_effort_the_last_one_left(self):
+        # #384 review P2: catalog.apply_entry wrote `efforts` only when the entry listed some, so the key was absent
+        # for a plain OpenAI-compatible model and effort.efforts fell through to the card. effort.line then ended at
+        # `return 'reasoning' if cfg.get('effort') else ''`, so the level the previous brain left survived /model,
+        # showed up in /effort, and Model put reasoning_effort on the wire to a model the catalog says takes none.
+        # delegate._brain starts from the parent's config and calls the same apply_entry, so a child inherited it too.
+        from caminus.ember.resident import catalog, effort as eff
+        conf=json.loads((self.home/'config.json').read_text())
+        conf['providers']=dict(plain=dict(kind='openai',endpoint='http://relay/plain/v1',relay=True))
+        (self.home/'config.json').write_text(json.dumps(conf))
+        catalog.refresh(self.home,json.loads((self.home/'config.json').read_text()),opener=self.catalog_opener())
+        # a level left over from a brain that had effort control
+        cfg=json.loads((self.home/'config.json').read_text())
+        cfg['effort']='xhigh'
+        (self.home/'config.json').write_text(json.dumps(cfg))
+        self.assertEqual(eff.line(cfg),'reasoning','the leftover level still reads as effort control before /model')
+        out=self.cmd('model',['plain-chat-1'])
+        self.assertNotIn('effort',out['current'],'the level the previous brain left is gone from the config')
+        self.assertIn('no effort control',out['note'],'the note says why the level went back to its default')
+        cfg=json.loads((self.home/'config.json').read_text())
+        self.assertEqual(cfg.get('efforts'),[],'the catalog said this model takes no reasoning_effort')
+        self.assertNotIn('effort',cfg)
+        self.assertEqual(eff.line(cfg),'','plain-chat-1 has no effort control')
+        self.assertEqual(eff.resolve(cfg),dict(model=None,reasoning_effort=None,anthropic_effort=None,thinking_off=False),
+                         'nothing about effort goes on the wire to it')
+        # and a child of that parent does not inherit a level either (delegate._brain reads the same apply_entry)
+        rt=Runtime(self.home)
+        try:
+            from caminus.ember.resident import delegate
+            rt.config['effort']='xhigh'          # as if the parent had one that apply_entry must replace
+            cfg2=dict(rt.config)
+            catalog.apply_entry(cfg2,catalog.find(catalog.load(self.home),'plain-chat-1'),dict(kind='openai',endpoint='http://relay/plain/v1'))
+            self.assertEqual(eff.line(cfg2),'','a child of a plain brain has no effort control either')
+            self.assertIsNone(eff.resolve(cfg2)['reasoning_effort'],'no level reaches the wire for the child')
         finally:rt.mail.close();rt.store.close()
 
     def test_a_paid_brain_compacts_early_by_the_owners_setting(self):

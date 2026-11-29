@@ -624,6 +624,14 @@ def apply_entry(conf, entry, spec):
         # with them (#384 review P2). effort.line prefers variants when present, so writing both changes nothing
         # for a brain that has them and fixes one whose levels the `elif` had lost.
         conf['efforts'] = list(entry['efforts'])
+    elif spec.get('kind') != 'anthropic' and not entry.get('variants') and spec.get('kind') != 'local':
+        # the catalog's own answer, the empty one included: a plain OpenAI-compatible entry lists no levels, which
+        # says this model takes no reasoning_effort. Leaving the key absent made effort.efforts fall through to the
+        # card and effort.line end at `if cfg.get('effort')`, so the level a previous brain left survived /model,
+        # showed up in /effort and went on the wire to a model that may refuse the field - and delegate._brain,
+        # which starts from the parent's config and calls this same function, handed a child its parent's level.
+        # The old `list(entry.get('efforts') or [])` wrote the empty list here; this restores that (#384 review P2).
+        conf['efforts'] = []
     if spec.get('kind') == 'anthropic' and entry.get('thinking') == 'adaptive':
         conf['thinking'] = 'adaptive'
     if entry.get('max_output') and spec.get('kind') != 'local':
