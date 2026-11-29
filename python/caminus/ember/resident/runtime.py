@@ -3078,11 +3078,14 @@ class Runtime:
         last_heartbeat=0
         if not target:
             self._note_cut_turns()
-            # Children left runnable belong to a run that ended: sweep them ONCE, before any live work starts. Ran
-            # on every pass, it paused the child a `delegate(wait=false)` call had just queued on the very next
-            # pass and reported it orphaned, so background delegation never ran (#384 review). sweep also skips a
-            # child this process registered, so the once-only call can never end a child of this run either.
-            delegate.sweep(self)
+        # Children left runnable belong to a run that ended: sweep them ONCE, before any live work starts. Ran
+        # on every pass, it paused the child a `delegate(wait=false)` call had just queued on the very next
+        # pass and reported it orphaned, so background delegation never ran (#384 review). sweep also skips a
+        # child this process registered, so the once-only call can never end a child of this run either.
+        # Oneshot sweeps too, sparing its own target: a crash mid-delegate leaves a queued child row with no
+        # runtime behind it, and an oneshot that skipped the sweep kept it `waiting()` forever, so every `finish`
+        # was refused and only starting the daemon could clear it (#384 re-review P2).
+        delegate.sweep(self, keep=(target,) if target else ())
         while stop is None or not stop():
             if not target and self._maybe_update():
                 return None                   # systemd restarts the daemon on the new runtime

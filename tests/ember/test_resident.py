@@ -3821,6 +3821,41 @@ for line in sys.stdin:
             self.assertEqual([d['child'] for d in done],[orphan])
         finally:rt.mail.close();rt.store.close()
 
+    def test_an_oneshot_start_sweeps_a_leftover_child_but_not_its_own_target(self):
+        # #384 re-review P2: sweep ran only in the daemon (`if not target`), so `caminus ember once --goal-id <p>`
+        # never swept. A run killed while a wait=false child was queued left that row open, and nothing else
+        # closes it: settle leaves a working parent's queued child alone, the wake loop only wakes a
+        # waiting_children parent, and oneshot ticks children only of a waiting_children parent. `waiting()` kept
+        # naming it, so every `finish` was refused and only starting the daemon could clear it. A process start
+        # proves no other runtime runs (the store has one writer), so an open child row is a leftover in either
+        # mode - but the goal this start was asked to run is not.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        seen=[]
+        sweep=delegate.sweep
+        def recording(rt_,keep=()):
+            seen.append(tuple(keep))
+            return sweep(rt_,keep)
+        try:
+            parent=rt.store.enqueue('p')
+            target=rt.store._enqueue('t',kind='delegate')
+            rt.store.delegate_add(target,parent,'','','worker',0.5)
+            leftover=rt.store._enqueue('o',kind='delegate')
+            rt.store.delegate_add(leftover,parent,'','','worker',0.5)
+            delegate.sweep=recording
+            try:
+                rt.run(target=target,stop=lambda:True)
+            finally:
+                delegate.sweep=sweep
+            self.assertEqual(seen,[(target,)],'the oneshot start swept once, sparing its own target')
+            self.assertEqual(rt.store.goal(target)['state'],'queued','the target this start was asked to run stays')
+            self.assertEqual(rt.store.delegate(target)['outcome'],'')
+            self.assertEqual(rt.store.goal(leftover)['state'],'paused','the leftover child is swept in oneshot too')
+            self.assertIn('runtime ended mid-delegation',rt.store.goal(leftover)['error'])
+            self.assertEqual(rt.store.delegate(leftover)['outcome'],'orphaned')
+            self.assertEqual(delegate.waiting(rt,parent),[target],'only the live target is still waited for')
+        finally:rt.mail.close();rt.store.close()
+
     def test_sweep_closes_a_row_whose_child_goal_is_gone(self):
         # #384 review P1: settle guarded the child's goal read but sweep did not, so a delegates row left behind by a
         # hand edit or a partial restore (the schema has no foreign key) raised `unknown goal` out of Runtime.run

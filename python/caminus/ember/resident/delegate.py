@@ -1240,15 +1240,23 @@ def note_spend(rt, gid, usd, allowance):
     rt.store.delegate_spend(gid, usd or 0.0, allowance or 0.0)
 
 
-def sweep(rt):
+def sweep(rt, keep=()):
     """At a runtime start, a child left runnable belongs to a run that ended (the store has one writer, and the
     runtime lock proved no other process holds it): pause it so it cannot run later on the wrong brain, and close
     its report as orphaned - its parent, if it is still waiting, wakes from `settle`.
 
     A child this process registered (delegate_caps, filled by start()) is live here: its model and cap are in this
     process's memory, so it is not an orphan, and pausing it would end the very child a delegate(wait=false) call
-    just queued (#384 review: the daemon swept on every pass, so every background child died with zero steps)."""
+    just queued (#384 review: the daemon swept on every pass, so every background child died with zero steps).
+
+    keep: goals this start must not sweep - the oneshot target itself, which the caller asked to run. Nothing else
+    is spared: a child row open at a process start has no live runtime behind it either way, so an oneshot start
+    must sweep too, or a crash mid-delegate left a queued child that blocks its parent's `finish` for good
+    (#384 re-review P2: `caminus ember once --goal-id <parent>` never swept)."""
+    keep = set(keep or ())
     for row in rt.store.delegates(open_only=True):
+        if row['child'] in keep:
+            continue                      # the goal this start was asked to run
         if row['child'] in (getattr(rt, 'delegate_caps', None) or ()):
             continue                      # running in this process now
         try:
