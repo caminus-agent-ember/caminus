@@ -116,7 +116,8 @@ def compare(rows, base, arm):
             better.append(brain)
         out.append(row)
     missing = [o for o in out if 'missing' in o]
-    verdict = ('incomplete: a brain lacks one of the arms' if missing else
+    verdict = ('incomplete: every run ended in error, so there is nothing to compare' if not out else
+               'incomplete: a brain lacks one of the arms' if missing else
                'worse for ' + ', '.join(worse) if worse else
                'better across the board' if better else 'no difference')
     if thin and not missing:
