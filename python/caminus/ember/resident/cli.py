@@ -1051,8 +1051,9 @@ def main(argv=None,stdin=None):
                 except OSError as e:
                     raise ValueError('cannot read config.json (%s): check the file and its permissions' % e)
                 if a.on or a.off:
+                    base=json.loads(json.dumps(cfg))
                     cfg['reflect']=bool(a.on)
-                    atomic_json(home/'config.json',cfg)
+                    cfg=config_write(home,base,cfg)
             finally:
                 store.close()
             emit(dict(name=a.name,reflect=bool(cfg.get('reflect',False))),a.json)
