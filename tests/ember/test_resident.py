@@ -9472,6 +9472,31 @@ for line in sys.stdin:
             self.assertEqual(rt._failure_text({}),'')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_judge_wait_is_not_a_failed_call_in_the_reflection(self):
+        # #383 review P2: `brief()` called `rt._failure_text` directly, while the runtime exempted
+        # `result['waiting']` itself before calling the same classifier. A judge `wait` verdict (judge.py:
+        # error=..., waiting=True) is stored verbatim as a tool_result, so a goal that waited on CI was told its
+        # `finish` call had FAILED - the one shape the runtime explicitly does not count. The exemption is inside
+        # the classifier now, so both callers get it.
+        self.gates_on()
+        self.reflect_on()
+        from caminus.ember.resident import reflect
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Wait on CI.');rt.store.update(gid,done_check='x',state='working')
+            rt.store.event('tool_result',dict(name='terminal',call_id='w1',
+                result=dict(error='not proven yet, something is still running: ci. Use the wait tool.',waiting=True)),gid)
+            rt.store.event('tool_result',dict(name='waited',call_id='w2',result=dict(slept=30)),gid)
+            rt.store.event('tool_result',dict(name='terminal',call_id='w3',
+                result=dict(command='pytest -q',exit_code=1,output='1 failed\n')),gid)
+            text=reflect.brief(rt,gid,'Done.','')
+            self.assertIn('1 of those calls failed',text,'only the exit was a failure, the judge wait was counted too')
+            self.assertIn('terminal: exit 1: 1 failed',text)
+            self.assertNotIn('something is still running',text,'a judge wait was reported as a failed call')
+            self.assertEqual(rt._failure_text(dict(error='still running',waiting=True)),'',
+                             'the waiting exemption must be the classifier\'s own rule, for every caller')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_reflection_stops_before_the_retry_when_the_daemon_is_going(self):
         # #383 review P2: stopping() was read once before the first call; a SIGTERM while an unreadable reply was in
         # flight let the retry spend another 60 s timeout — the wait stopping()'s docstring warns about. It is read

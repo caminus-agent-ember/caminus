@@ -911,6 +911,12 @@ class Runtime:
         pausing goals through the watchdog."""
         if not isinstance(result, dict):
             return ''
+        if result.get('waiting'):
+            # a judge `wait` verdict is not a failure (#383 review P2): the exemption lives HERE, inside the one
+            # classifier, because the reflection calls this function directly and used to count every judge wait as a
+            # failed `finish` call. Calling the classifier and then exempting its answer in one caller is how the two
+            # drifted; now the rule is the function's own.
+            return ''
         if result.get('error'):
             return str(result['error'])
         code = result.get('exit_code')
@@ -1549,7 +1555,7 @@ class Runtime:
             # The list lives in this process only: after a restart mid-turn, the recovered later calls run as made.
             later = {a['id'] for a in self.store.actions(action['goal']) if a['id'] != action['id']}
             self.__dict__.setdefault('_browser_skip', {}).setdefault(action['goal'], set()).update(later)
-        failure = None if result.get('waiting') else self._failure_text(result)
+        failure = self._failure_text(result)     # `waiting` is exempt inside the classifier, for every caller
         if failure and not refused:
             try:
                 count = self.store.note_failure(action['goal'], signature, failure)
