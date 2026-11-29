@@ -652,6 +652,9 @@ def observed_text(verdict):
             f"{o['brain']} {o['base']['false_completions']} -> {o['arm']['false_completions']}" for o in cells))
         parts.append('median steps: ' + ', '.join(
             f"{o['brain']} {_steps(o['base'])} -> {_steps(o['arm'])}" for o in cells))
+    if verdict.get('counted'):
+        parts.append(f"{len(verdict['counted'])} run(s) ended in error while the other arm ran the same task and are "
+                     "counted as that arm's failed run: " + ', '.join(verdict['counted'][:5]))
     if verdict.get('errored'):
         parts.append(f"{len(verdict['errored'])} run(s) ended in error and are left out: "
                      + ', '.join(verdict['errored'][:5]))
@@ -840,7 +843,11 @@ def cmd_propose(a, run, run_defaults=None):
         # plan is deterministic, so require every planned run to have a row that did not end in error - the same test
         # `lab.py run` uses to decide a run is done - rather than re-deriving a per-cell count rule.
         planned = [r['id'] for r in runner.plan(suite, brains, arms, max(1, a.repeats), only or None)]
-        have = {r['id'] for r in report_mod.load(out) if r.get('state') != 'error'}
+        rows = report_mod.load(out)
+        # an errored run whose counterpart arm ran is that arm's result, not a hole to rerun: without this the arm
+        # that errors on every run made the record unclosable, and each rerun billed it again (#385 review, Opus P2)
+        have = ({r['id'] for r in rows if r.get('state') != 'error'}
+                | {i for i, c in report_mod.counted_errors(rows).items() if c})
         lacking = [i for i in planned if i not in have]
         if lacking:
             raise SystemExit(f'the runs do not judge the proposal ({len(lacking)} of {len(planned)} planned runs have no '

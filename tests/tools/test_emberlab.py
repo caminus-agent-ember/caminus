@@ -144,10 +144,30 @@ check(v(mk('x', 'A', 3, 1) + mk('x', 'B', 3, 3) + mk('y', 'A', 3, 2) + mk('y', '
 check(v(mk('x', 'A', 3, 2) + mk('x', 'B', 3, 2, false=1)).startswith('worse for x'),
       'compare: more false completions at the same pass rate is worse')
 errored = mk('x', 'B', 3, 2)
-errored[2].update(state='error')                # an infrastructure failure, not a failed check of the harness
-c2 = report.compare(mk('x', 'A', 3, 2) + errored, 'A', 'B')
-check(c2['brains'][0]['arm']['runs'] == 2 and c2['errored'] == ['xB2'] and 'left out' in report.compare_md(c2),
+errored[2].update(state='error')                # an infrastructure failure: both arms of that repeat errored
+base_errored = mk('x', 'A', 3, 2)
+base_errored[2].update(state='error')
+c2 = report.compare(base_errored + errored, 'A', 'B')
+check(c2['brains'][0]['arm']['runs'] == 2 and c2['brains'][0]['base']['runs'] == 2
+      and c2['errored'] == ['xA2', 'xB2'] and c2['counted'] == [] and 'left out' in report.compare_md(c2),
       f'compare: a run that ended in error is left out and named, not a failed check ({c2["verdict"]})')
+# an arm broken by its own config errors on every run while base passes: that error came with the arm, and calling the
+# cell "missing" kept the record open for good while every rerun executed and billed the arm again (#385 review,
+# Opus P2). Its counterpart arm ran, so it is the arm's failed run; an error in both arms is the transport's.
+broken = mk('x', 'B', 3, 0)
+broken[1].update(state='error', check=False)
+c3 = report.compare(mk('x', 'A', 3, 3) + broken, 'A', 'B')
+check(c3['verdict'].startswith('worse for x') and c3['brains'][0]['arm']['runs'] == 3
+      and c3['errored'] == [] and c3['counted'] == ['xB1'] and 'counted as' in report.compare_md(c3),
+      f'compare: an error whose other arm ran is the arm\'s failed run, not a missing cell ({c3["verdict"]}; '
+      f'{c3["errored"]} {c3["counted"]})')
+both = mk('x', 'A', 3, 3) + mk('x', 'B', 3, 3)
+both[3].update(state='error')
+both[0].update(state='error')
+c4 = report.compare(both, 'A', 'B')
+check(c4['errored'] == ['xA0', 'xB0'] and c4['counted'] == []
+      and c4['brains'][0]['base']['runs'] == 2 and c4['brains'][0]['arm']['runs'] == 2,
+      f'compare: an error in both arms is the transport\'s: left out, and left for a rerun ({c4["errored"]})')
 
 # ---- session (driven: we are the model)
 so = S / 'sessions'
