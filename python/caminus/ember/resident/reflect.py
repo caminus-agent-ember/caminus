@@ -53,6 +53,7 @@ STRICT = ('Answer with only the JSON object (or {"skip": true, "reason": "..."})
 
 def maybe(rt, gid, summary='', open_work=''):
     """One cheap call after a goal completed: a 'proposed' SIM record, or nothing. Never raises."""
+    msgs = []                     # (bound before the try: the TimeoutError arm below prices what was sent)
     try:
         from .freetime import KINDS as FREE_KINDS
         g = rt.store.goal(gid)
@@ -75,11 +76,15 @@ def maybe(rt, gid, summary='', open_work=''):
             return None
         if not callable(getattr(getattr(rt, 'model', None), 'complete', None)):
             return None           # a stubbed runtime (some tests drop a plain namespace in for the model)
-        if not _may_spend(rt, gid):
-            # the brain in force is the fallback and its daily allowance is spent (or it is unpriced): the turn
-            # after this one would not go there either, so the reflection does not spend past it (brains._allowed)
-            rt.store.event('reflection_skipped', dict(reason="the fallback's allowance is spent"), gid)
+        why = _spend_refusal(rt, gid)
+        if why:
+            # the brain in force is the fallback and its daily allowance is spent (or it is unpriced, or the gate
+            # itself raised): the turn after this one would not go there either, so the reflection does not spend
+            # past it (brains._allowed). The reason is the gate's own (see _spend_refusal): a raised gate is a
+            # harness defect, and the queue should not read it as a spent budget (#383 review P2).
+            rt.store.event('reflection_skipped', dict(reason=why), gid)
             return None
+        episode = _episode_start(rt, gid)    # (captured before the call: the reply belongs to THIS episode)
         msgs = [dict(role='system', content=SYSTEM),
                 dict(role='user', content=brief(rt, gid, summary, open_work))]
         text = _ask(rt, gid, msgs)
@@ -90,12 +95,13 @@ def maybe(rt, gid, summary='', open_work=''):
             if rt.stopping():
                 rt.store.event('reflection_failed', dict(reason='stopping before the retry', reply=text[:500]), gid)
                 return None
-            if not _may_spend(rt, gid):
+            why = _spend_refusal(rt, gid)
+            if why:
                 # The first call's own cost is priced into spent_today (brains.account in _ask), so a retry can
                 # start out over the allowance the runtime just refuses the goal's next turn on: the gate is read
                 # again here, and crossing it ends the reflection instead of billing past it (#383 review P1).
-                rt.store.event('reflection_skipped',
-                               dict(reason="the fallback's allowance is spent before the retry"), gid)
+                # The gate's own reason travels, with the retry named: a raised gate is not a spent budget.
+                rt.store.event('reflection_skipped', dict(reason=why + ' before the retry'), gid)
                 return None
             text = _ask(rt, gid, msgs + [dict(role='assistant', content=text[:2000]),
                                          dict(role='user', content=STRICT)])
@@ -106,10 +112,19 @@ def maybe(rt, gid, summary='', open_work=''):
         if rec.get('skip'):
             rt.store.event('reflection_skipped', dict(reason=rec['reason'][:300]), gid)
             return None
+        if _episode_start(rt, gid) != episode:
+            # The call took 60-120 s and the goal was continued while it ran (`send --continue` writes
+            # `episode_resumed`): this reply answers the OLD episode, and recording it now would stamp an old
+            # lesson with the new episode's eval_context (judge "not run") and then bill a second reflection for
+            # the same goal at the new episode's own finish. Drop it; the proposal belongs to an episode that has
+            # already ended (#383 review P2).
+            rt.store.event('reflection_skipped',
+                           dict(reason='the goal was continued while the reflection was in flight'), gid)
+            return None
         goal = rt.store.goal(gid) or {}
         rec.update(status='proposed',
                    eval_context='goal %s · %s steps · judge %s' % (
-                       gid[:8], goal.get('steps') or 0, _judge(rt, gid, _episode_start(rt, gid))[0] or 'not run'))
+                       gid[:8], goal.get('steps') or 0, _judge(rt, gid, episode)[0] or 'not run'))
         return sim.record(rt, gid, rec)
     except Exception as e:
         try:
@@ -122,8 +137,16 @@ def maybe(rt, gid, summary='', open_work=''):
                 # The endpoint did not answer within the attempt's own bound. Same kind of nothing as a stop-cut
                 # call: the harness was not at fault and the next goal may try again, so it is a skip, not a
                 # `reflection_failed` a person would read as a defect (#383 review P2-2).
+                # The abandoned call may still be generating, and its own usage cannot be priced here (see
+                # _bounded's contract): the event carries an upper bound marked as such, and the same bound is
+                # debited to the ledgers now, on this thread, so a total does not read low by a call no metering
+                # site ever saw (#383 review P2).
+                bound = _unpriced(rt, msgs)
                 rt.store.event('reflection_skipped',
-                               dict(reason='the endpoint did not answer in time', detail=str(e)[:200]), gid)
+                               dict(reason='the endpoint did not answer in time', detail=str(e)[:200],
+                                    unpriced=bound), gid)
+                if bound:
+                    _charge_estimate(rt, gid, bound)
             else:
                 rt.store.event('reflection_failed', dict(reason='%s: %s' % (type(e).__name__, str(e)[:300])), gid)
         except Exception:
@@ -137,14 +160,16 @@ def _bounded(rt, fn, seconds=None):
     The socket timeout passed to complete() bounds each read, not the call: a stream that trickles one byte just
     under the timeout holds the caller indefinitely, and a call already in flight when SIGTERM arrives still adds
     its read to the shutdown wait. The call runs on a worker thread and this one waits at most `seconds` (TIMEOUT
-    unless a test says otherwise), checking the stop flag on the way, then closes the call's socket with
-    Model.abort() so the blocked read ends now. What fn returned is returned; what it raised is raised again.
+    unless a test says otherwise), checking the stop flag on the way, then closes the call's own sockets with
+    Model.abort(thread=worker) so the blocked read ends now. Only that thread's sockets: a side call that missed its
+    deadline must not cut the turn that shares this Model (#383 review P2). A stop request still closes everything
+    (abort() with no thread): the daemon is going away and no server should keep generating for it.
 
     Accounting contract for the abandoned path (#383 review P2): the caller's own metering (`rt._meter`,
     `rt.brains.account`) runs on THIS thread after this returns, so a call abandoned here is never priced by the
-    caller. The abandoned call keeps running on its daemon thread and may still write model.last_usage/last_call/
-    last_speed when it finally returns; that write cannot be priced either, because every metering site pairs with
-    a complete() that rewrote them first, and it cannot write the store (those calls stay on the loop thread).
+    caller, and pricing `rt.model.last_usage` here would charge the *previous* call. What the caller does instead is
+    debit the bound `_unpriced` computes, at abandonment, on this same thread: the ledgers keep one writer, and a
+    total that would otherwise read low says what part of it is a bound (see `_charge_estimate`).
     """
     out = {}
 
@@ -164,7 +189,13 @@ def _bounded(rt, fn, seconds=None):
             abort = getattr(getattr(rt, 'model', None), 'abort', None)
             if callable(abort):
                 try:
-                    abort()             # (the server stops generating too: an abandoned call keeps it busy)
+                    if stop:
+                        abort()         # (the daemon is going away: nothing should keep a server busy)
+                    else:
+                        try:
+                            abort(thread=worker.ident)   # (only this call's sockets: #383 review P2)
+                        except TypeError:
+                            abort()     # (a model whose abort takes no argument: close everything, as before)
                 except Exception:
                     pass
             worker.join(5)              # (a call that ignores the closed socket is left to daemon exit)
@@ -177,11 +208,58 @@ def _bounded(rt, fn, seconds=None):
     return out.get('value')
 
 
+def _charge_estimate(rt, gid, usd):
+    """Debit an abandoned call's upper bound to the two ledgers that would have priced it.
+
+    The call was abandoned by `_bounded` and the provider may still bill it, but no metering site pairs with it, so
+    both ledgers would read low: spend.json (what the status line shows) and, when the fallback served it, the
+    fallback's allowance (brains.account), which gates the next turn. The bound, never a measurement: spend.json
+    counts it apart (`est_usd`) so a reader can tell a bound from a priced turn. Runs on the loop thread, where both
+    writers live, so this adds no second writer. Never raises: this is a correction to a report, and losing a
+    finished goal to it would be far worse than a ledger reading low."""
+    for owner, name in ((rt, '_meter_estimate'), (getattr(rt, 'brains', None), 'account_estimate')):
+        fn = getattr(owner, name, None)
+        if not callable(fn):
+            continue                    # (a stubbed runtime in a test, or an older brain object)
+        try:
+            fn(gid, usd)
+        except Exception:
+            pass
+
+
+
+def _unpriced(rt, msgs):
+    """What an abandoned call may have cost, as an upper bound: never a charge.
+
+    A call `_bounded` abandoned is still running on its daemon thread, and its own last_usage lands only when it
+    finally returns. Pricing `last_usage` here would charge the *previous* call, or the same call twice when the
+    thread lands, which is why the caller does not price it (test_an_abandoned_reflection_call_is_not_priced_by_the
+    _caller). What it can do is say how much is missing from the ledger: the input as sent, counted the way the
+    model's own fallback counter counts it (UTF-8 bytes plus framing), and the whole output cap, priced at the
+    model's rates. An unpriced model says None rather than a guessed dollar figure (#383 review P2)."""
+    if not msgs:
+        return None
+    try:
+        from .model import price
+        model = getattr(rt, 'model', None)
+        config = getattr(model, 'config', None) or {}
+        usage = dict(prompt_tokens=len(json.dumps(msgs, ensure_ascii=False).encode()) + 256 * len(msgs),
+                     completion_tokens=MAX_TOKENS)
+        return price(config.get('model'), usage, (getattr(model, 'last_call', None) or {}).get('served'))
+    except Exception:
+        return None              # an upper bound is a courtesy in the event, never a reason to lose the skip
+
+
 def _ask(rt, gid, msgs):
     """One short call, priced into the goal's spend like any other turn, on its own timeout: the goal is already
     complete, so a hung endpoint must not hold the loop for a turn's 900 s. It runs on the loop thread (one call per
     completed goal, and the loop is idle between goals), so the bound that matters is TIMEOUT per attempt, whole
-    (_bounded): two at most, when the first reply could not be read, and never one past a stop request."""
+    (_bounded): two at most, when the first reply could not be read, and never one past a stop request.
+
+    The same thread is why the spend reads around this call are sound: `spent_today` is written by `account()` here
+    and re-read by the gate in `_spend_refusal`, with no other writer in between. Move this call to a worker thread
+    (the fix for the hung-endpoint bound above) and those reads must move with it, re-reading `spent_today` and
+    `probe` there rather than trusting a value read on the loop thread."""
     reply = _bounded(rt, lambda: rt.model.complete(msgs, tools=None, max_tokens=MAX_TOKENS, timeout=TIMEOUT))
     try:
         rt.brains.account(gid)
@@ -224,25 +302,38 @@ def _episode_start(rt, gid):
     return row['seq'] if row else 0
 
 
-def _may_spend(rt, gid):
-    """Whether the brain in force may take this call: the primary is the model the user chose, so it always may; the
-    fallback is gated by the runtime's own rule, not a copy of it (brain.Brains._allowed).
+def _spend_refusal(rt, gid):
+    """Why the brain in force may not take this call, or None when it may: the primary is the model the user chose,
+    so it always may; the fallback is gated by the runtime's own rule, not a copy of it (brain.Brains._allowed).
+
+    The reason is returned rather than a bool so a skip event says WHAT refused: a spent allowance and a gate that
+    raised are different facts about the harness, and the reviewer reading the queue could not tell them apart while
+    both wrote "the fallback's allowance is spent" (#383 review P2: a defect in _allowed read as a spent budget).
     """
     brains = getattr(rt, 'brains', None)
     try:
         if brains is None or not brains.cfg or getattr(rt, 'model', None) is not brains.fallback:
-            return True
+            return None
         # Reuse the runtime's gate rather than restating it. A copy drifted once already: this guard checked only
         # spent_today() < budget_usd, so an unpriced remote fallback (brain._allowed refuses it: "cannot be
         # limited") still served a billed reflection past the cap the runtime enforces on the goal's own turns
         # (review P1). _allowed is the one rule now: unpriced remote is refused, a spent allowance is refused,
         # and a free-time goal follows _free_choice exactly as a work turn does.
-        return bool(brains._allowed(gid))
-    except Exception:
+        if brains._allowed(gid):
+            return None
+        return "the fallback's allowance is spent"
+    except Exception as e:
         # fail closed when the fallback is in force and the gate cannot be evaluated at all: skipping a
         # reflection costs a proposal, a call past an unreadable cap costs money (a stub runtime never reaches
-        # here - `not brains.cfg` above is the stub case).
-        return False
+        # here - `not brains.cfg` above is the stub case). The type name travels with the skip: an exception
+        # from _allowed itself is a defect, not a budget, and the queue should say which it was.
+        return "the fallback's gate raised %s: %s" % (type(e).__name__, e)
+
+
+def _may_spend(rt, gid):
+    """Whether the brain in force may take this call: `_spend_refusal` as the bool its callers had before the
+    reason was kept, so a caller that only branches does not have to unpick a sentence."""
+    return _spend_refusal(rt, gid) is None
 
 
 def _judge(rt, gid, since=0):

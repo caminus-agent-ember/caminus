@@ -1280,7 +1280,9 @@ class Runtime:
             # record; it reads the goal it just closed, and never raises. On this thread it can hold the loop for
             # up to ~120 s (one 60 s attempt, plus a second only when the first reply could not be read): the goal
             # is already committed, and stopping() cuts the wait short. Fine while 'reflect' defaults off; if that
-            # default ever flips, move the call to a worker thread (the store already serializes completions)
+            # default ever flips, the call moves to a worker thread that carries its own store connection and its
+            # own Model: one sqlite connection belongs to this thread (a cross-thread read raises), and last_usage
+            # is single-valued, so two calls sharing one Model would misattribute each other's spend
             # (#383 review P2).
             reflect.maybe(self, gid, summary, open_work)
 
@@ -2044,6 +2046,35 @@ class Runtime:
         if len(goals) > 500:                  # bounded: the oldest goals' totals go first
             for k in list(goals)[:len(goals) - 500]:
                 goals.pop(k)
+        atomic_json(path, state)
+
+    def _meter_estimate(self, gid, usd):
+        """A bound, not a measurement: what an abandoned call may have cost, into spend.json.
+
+        The reflection's abandoned call cannot be priced (reflect._bounded's contract), and a total that reads low
+        is worse than one that says how much of it is a bound: the amount joins the day's `usd` (so the status line
+        is not low by it) and is counted apart in `est_usd`/`goals_est`, so a reader can tell the two apart. No
+        `turns` increment: a bound is not a priced turn. Called on the loop thread only (#383 review P2)."""
+        try:
+            usd = float(usd)
+        except (TypeError, ValueError):
+            return
+        if usd <= 0:
+            return
+        import datetime
+        path = self.home / 'spend.json'
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            state = {}
+        day = state.setdefault('days', {}).setdefault(datetime.date.today().isoformat(), dict(usd=0.0, turns=0))
+        day['usd'] = round(day['usd'] + usd, 6)
+        day['est_usd'] = round(day.get('est_usd', 0.0) + usd, 6)
+        goals_est = state.setdefault('goals_est', {})
+        goals_est[gid] = round(goals_est.get(gid, 0.0) + usd, 6)
+        if len(goals_est) > 500:              # bounded, as goals is: the oldest totals go first
+            for k in list(goals_est)[:len(goals_est) - 500]:
+                goals_est.pop(k)
         atomic_json(path, state)
 
     def _gate_check(self, gid, g):
