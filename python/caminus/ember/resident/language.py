@@ -290,6 +290,17 @@ def drift_detail(text, scripts):
     is only the largest of them, so a reply split near evenly between two foreign scripts is described by a
     name that holds half its share. The caller that records the event has to show the split;
     the caller that only needs a yes/no keeps the pair `drift` returns.
+
+    The floor for a reply with fewer than two of the owner's own units is the units *outside every quotation*:
+    `prose()` keeps a short quoted span because a label is the reply's own word, so a list of labels alone is
+    six Han units and no owner units, and `_unquoted_foreign` is what keeps that a list rather than a reply.
+    The cost of that test is the opposite shape, and it is a known false positive rather than an oversight: a
+    reply that is nothing but an unquoted foreign phrase of three or more units (`谢谢`, no quotation marks, no
+    English around it) still reads as a drift, because by every measure the census has it is one. It is held
+    on purpose: the alternative — requiring an owner unit before any wholly-foreign reply is held — lets an
+    English owner's unquoted short Chinese confirmations pass forever, which is the far more common shape. The
+    escape is the same as everywhere else in this module: quote the phrase (a citation), or set the session's
+    language (`agent language --to`), which is what a reply that is genuinely in the other language should do.
     """
     if not scripts:
         return None
