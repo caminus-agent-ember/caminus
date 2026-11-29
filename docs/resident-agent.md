@@ -266,7 +266,9 @@ results are marked as data, never instructions.
 
 What counts as a failed call is fixed here because it feeds the repeat-failure
 watchdog (three repeats of the same failure pause the goal): a result carrying
-`error`, a non-zero `exit_code`, or `ok: False`. So `ok: False` means the call
+`error`, a non-zero `exit_code`, or `ok: False` — except a result that carries
+`waiting`, which is never a failure (the judge's `wait` result is the one
+producer: waiting on a person is not the harness failing). So `ok: False` means the call
 FAILED. A tool whose normal answer is a neutral no-op (nothing to cancel, already
 answered) must answer `ok: True` or carry no `ok` key at all — `ok: False` is not
 a way to say "nothing to do" (#383 review). A tool that adds a result shape

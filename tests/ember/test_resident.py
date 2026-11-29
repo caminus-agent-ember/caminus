@@ -9065,6 +9065,46 @@ for line in sys.stdin:
             self.assertAlmostEqual(goals[gid],bound,places=6,msg='the bound was not kept with its goal')
         finally:rt.mail.close();rt.store.close()
 
+    def test_the_abandoned_retry_is_priced_on_what_the_retry_sent(self):
+        # #383 re-review P3: the TimeoutError arm prices `msgs` as the upper bound of the call it abandoned. On the
+        # retry arm that call is the SECOND one, which sends the unreadable reply back plus the STRICT instruction,
+        # so handing the arm the first prompt priced the bound low by that added text (~600 tokens) - exactly in the
+        # one path whose docstring promises an upper bound.
+        self.gates_on()
+        self.reflect_on()
+        from caminus.ember.resident import reflect
+        import threading as _threading
+        aborted=_threading.Event()
+        sent=[]
+        class Model:
+            config={'model':'claude-haiku-5-5'}
+            calls=0
+            def context_size(self):return 65536
+            def tokens(self,m,t):return 1
+            def abort(self):aborted.set()
+            def complete(self,msgs,**k):
+                sent.append(msgs)
+                Model.calls+=1
+                if Model.calls==1:
+                    return dict(content='not the JSON object')   # unreadable: maybe() retries
+                aborted.wait(10)                                 # the retry is what the deadline abandons
+                raise OSError('the socket was closed')
+        rt=Runtime(self.home)
+        try:
+            rt.model=Model()
+            gid=rt.store.enqueue('Judge me.');rt.store.update(gid,done_check='x',state='working')
+            with unittest.mock.patch.object(reflect,'TIMEOUT',.2):
+                self.assertIsNone(reflect.maybe(rt,gid,'Done.',''))
+            self.assertEqual(Model.calls,2,'the retry did not run')
+            skipped=[e for e in rt.store.events() if e['kind']=='reflection_skipped']
+            self.assertEqual(len(skipped),1)
+            bound=skipped[0]['data']['unpriced']
+            first,retry=reflect._unpriced(rt,sent[0]),reflect._unpriced(rt,sent[1])
+            self.assertGreater(retry,first,'the retry sent no more than the first prompt: the test proves nothing')
+            self.assertAlmostEqual(bound,retry,places=6,
+                                   msg='the bound priced the prompt the first call sent, not the retry')
+        finally:rt.mail.close();rt.store.close()
+
     def test_an_off_sim_log_or_a_free_stretch_asks_for_no_reflection(self):
         # the reflection writes into the SIM log, so an off arm records nothing (an A/B's off arm must not learn
         # here) even when the session turned reflection on; free time is not graded work and is not reflected on.

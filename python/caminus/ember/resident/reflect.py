@@ -103,8 +103,17 @@ def maybe(rt, gid, summary='', open_work=''):
                 # The gate's own reason travels, with the retry named: a raised gate is not a spent budget.
                 rt.store.event('reflection_skipped', dict(reason=why + ' before the retry'), gid)
                 return None
-            text = _ask(rt, gid, msgs + [dict(role='assistant', content=text[:2000]),
-                                         dict(role='user', content=STRICT)])
+            # rebound, not a temporary: the TimeoutError arm below prices `msgs` as the upper bound of a call it
+            # abandoned, and on this arm that call is the retry - which sends the unreadable reply back plus the
+            # STRICT instruction. Handing the arm the original prompt priced it low by the retry's own text in the
+            # one path whose docstring promises an upper bound (#383 re-review P3).
+            # rebound, not a temporary: the TimeoutError arm below prices `msgs` as the upper bound of a call it
+            # abandoned, and on this arm that call is the retry - which sends the unreadable reply back plus the
+            # STRICT instruction. Handing the arm the original prompt priced it low by the retry's own text in the
+            # one path whose docstring promises an upper bound (#383 re-review P3).
+            msgs = msgs + [dict(role='assistant', content=text[:2000]),
+                           dict(role='user', content=STRICT)]
+            text = _ask(rt, gid, msgs)
             rec = parse(text)
         if rec is None:
             rt.store.event('reflection_failed', dict(reason='the reply could not be read, twice', reply=text[:500]), gid)
