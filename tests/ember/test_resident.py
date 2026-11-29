@@ -4085,7 +4085,10 @@ for line in sys.stdin:
             import sqlite3
             boom=RuntimeError('the run died')
             calls=[]
-            def flaky(child,outcome,report=None):
+            # the close passes the run's real spend and allowance (delegate.py `_close_facts`), so the stub has to
+            # take them: without `**kw` the TypeError came from binding the call, `calls` stayed empty and the
+            # traced error read "unexpected keyword argument" instead of the store's own words
+            def flaky(child,outcome,report=None,**kw):
                 calls.append(outcome)
                 raise sqlite3.OperationalError('database is locked')
             with unittest.mock.patch.object(rt,'run',side_effect=boom), \
