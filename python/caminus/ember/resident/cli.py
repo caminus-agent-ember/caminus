@@ -1,5 +1,7 @@
 """The scriptable resident entry point. All execution modes call Runtime.run."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import io
 import json
 import os
@@ -27,6 +29,25 @@ from . import export as export_mod
 
 SPEED_FRESH_S = 120   # seconds a measured decode speed stays on the status line while a goal works
 LIVE_POLL_S = 1.0     # the longest a status call waits on a Caminus server's /caminus/status for the live speed
+
+
+@contextmanager
+def config_lock(home):
+    """Hold `config.lock` while a command reads `config.json`, changes one key and writes it back.
+
+    `atomic_json` makes each write all-or-nothing, but two writers that each read the file before the other
+    wrote still lose one update: `agent language --to A` and `--to B` run together, each reads the other key's
+    old value, and the second write reverts the first. The lock is a separate file from `runtime.lock` on
+    purpose: that one is non-blocking and is held by a live daemon for its whole life, and `agent language` is
+    exactly the state it must work in. This one blocks, is held for one read-modify-write, and is created on
+    first write only, so a read-only `agent language` still creates nothing in the home.
+    """
+    with (Path(home) / 'config.lock').open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def _read_config(home, missing_ok):
@@ -846,18 +867,23 @@ def main(argv=None,stdin=None):
                 # with the blank-name error named the less likely mistake. Whatever the name is, both
                 # flags together is the thing to say.
                 raise ValueError('use --to NAME or --auto, not both')
-            if a.to is not None:
-                if not a.to.strip():
-                    # `--to ''` is falsy, so it used to skip both writes and print a derived answer while an old
-                    # `language` key stayed in config.json, disagreeing with the display: say so.
-                    # One block for both the refusal and the write: as two back-to-back `if a.to is not None:`
-                    # blocks, a later edit to the first would read as guarding both.
-                    raise ValueError('--to needs a language name; use --auto to drop the setting')
-                cfg['language']=a.to.strip()
-                atomic_json(home/'config.json',cfg)
-            elif a.auto:
-                cfg.pop('language',None)
-                atomic_json(home/'config.json',cfg)
+            if a.to is not None and not a.to.strip():
+                # `--to ''` is falsy, so it used to skip both writes and print a derived answer while an old
+                # `language` key stayed in config.json, disagreeing with the display: say so.
+                # One block for both the refusal and the write: as two back-to-back `if a.to is not None:`
+                # blocks, a later edit to the first would read as guarding both.
+                raise ValueError('--to needs a language name; use --auto to drop the setting')
+            if a.to is not None or a.auto:
+                # The lock wraps the re-read as well as the write: the config read above is only for the
+                # refusal, and a write based on it would carry every other key as it stood before another
+                # writer's change. Re-read under the lock, change the one key, write it back.
+                with config_lock(home):
+                    cfg=_read_config(home,missing_ok=False)
+                    if a.to is not None:
+                        cfg['language']=a.to.strip()
+                    else:
+                        cfg.pop('language',None)
+                    atomic_json(home/'config.json',cfg)
             # The config this op already read and wrote, not a second read of the file: another writer between
             # the write and a re-read would otherwise be reported as the name this op just set.
             # On a read-only call (`language`, no flags) `cfg` is the same read, so one path serves both.

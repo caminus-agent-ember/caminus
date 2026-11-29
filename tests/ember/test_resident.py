@@ -2960,6 +2960,33 @@ for line in sys.stdin:
         self.assertIsNone(language.drift(labels,('Latin',)),
                           'nor does a short curly-quoted label make English prose a drift')
 
+    def test_a_reply_of_quoted_terms_alone_is_not_a_reply_in_that_language(self):
+        # the short-quote floor keeps a label, so a reply that is nothing but labels
+        # (`"\u8c22\u8c22" "\u4f60\u597d" "\u518d\u89c1"`) censused as six Han units and no owner units, and the
+        # wholly-foreign floor held a correct short reply as a drift. The floor rests on the reply being
+        # *written* in that language; quoted terms are not. What the rule must not do is stop holding the
+        # shapes either side of it: an unquoted term keeps the drift, and a term the reply frames in its own
+        # language keeps it too.
+        from caminus.ember.resident import language
+        terms='"\u8c22\u8c22" "\u4f60\u597d" "\u518d\u89c1"'
+        self.assertEqual(language.units(terms),({'Han': 6}, 6),
+                         'the census still counts the labels: six Han units, none the owner\'s')
+        self.assertIsNone(language.drift(terms,('Latin',)),
+                          'quoted terms alone are a list, not a reply in that language')
+        self.assertIsNone(language.drift('ok '+terms,('Latin',)),
+                          'one borrowed owner unit does not turn the list into a reply')
+        # the neighbours: unquoted Han still drifts, and so does a label around the owner's own word
+        self.assertEqual(language.drift('\u597d\u7684 "\u8c22\u8c22"',('Latin',)),('Han',1.0),
+                         'unquoted Han in the reply is still a drift')
+        self.assertEqual(language.drift('\u6587\u4ef6\u5728',('Latin',)),('Han',1.0),
+                         'an unquoted short foreign reply is still a drift')
+        self.assertEqual(language.drift('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002',('Latin',)),('Han',1.0),
+                         'a whole short reply in another script is still a drift')
+        # and the mixed-floor shapes keep its second value: two owner units buy the 6-unit floor, quoted or not
+        self.assertEqual(language.drift('Flags "\u5f00" "\u5173" "\u505c" "\u8d70" set.',('Latin',)),
+                         ('Han',.6666666666666666),
+                         'a drift whose foreign units are labels, in a reply with its own prose, is still held')
+
     def test_a_reply_is_censused_in_one_prose_pass_and_prose_is_not_idempotent(self):
         # `units` handed `prose(text)` to `_census`, which applied `prose` again, and
         # the quote floor reached the same private counter, so the text the checker recorded and the text the floor
@@ -4045,6 +4072,32 @@ for line in sys.stdin:
         self.assertEqual((out['language'],out['source'],out['scripts']),('Korean','config',['Hangul']),
                          'the op reports the name it wrote, and writes it')
         self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Korean')
+
+    def test_two_language_writers_do_not_lose_each_others_keys(self):
+        # `agent language` read config.json, changed one key and wrote the whole file back. Two writers that
+        # both read before either wrote lost one update: the second write carried the first key's old value.
+        # `atomic_json` only makes each write whole. The op now re-reads and writes under `config.lock`.
+        # The lock is held here before the writer starts, so the writer cannot write until this test's own
+        # change has landed; a write built on the pre-lock read would revert it, and does not.
+        import fcntl
+        from caminus.ember.resident.store import atomic_json
+        stale=json.loads((self.home/'config.json').read_text())
+        with (self.home/'config.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            p=subprocess.Popen(self.argv('language',['--to','Korean']),
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.processes.append(p)
+            # another writer lands a key while the language writer is between its read and its write
+            atomic_json(self.home/'config.json',{**stale,'marker':1})
+            time.sleep(.2)
+            self.assertNotIn('language',json.loads((self.home/'config.json').read_text()),
+                             'the writer is blocked on the lock, not racing the test')
+            fcntl.flock(held,fcntl.LOCK_UN)
+        out,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,0,out+'\n'+err)
+        cfg=json.loads((self.home/'config.json').read_text())
+        self.assertEqual(cfg.get('language'),'Korean','the writer kept the name it set')
+        self.assertEqual(cfg.get('marker'),1,'the writer did not revert a key it never read under the lock')
 
     def test_a_borrowed_term_is_not_a_language_drift_whatever_script_it_is_written_in(self):
         # `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or

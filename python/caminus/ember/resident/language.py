@@ -162,6 +162,21 @@ def _strip_quoted(text, own=None):
     return _QUOTED.sub(one, text)
 
 
+def _unquoted_foreign(text, scripts):
+    """True when a unit of a non-owner script in the prose `text` sits outside a quotation.
+
+    `prose()` keeps a *short* quoted span (`set the flag "开"`) because a label is the reply's own word, so a
+    reply of nothing but labels — `"谢谢" "你好" "再见"` — reaches the census as six Han units and no owner
+    units, and the wholly-foreign floor held a correct short reply as a drift. The floor rests on the reply
+    being *written* in that language; three quoted terms are not. Removing every quoted span and asking
+    whether any foreign unit survives separates the two without a new length constant: a label still counts
+    when the reply says anything around it in the owner's language (that is the `own >= 2` shape, which never
+    reaches this helper) or when the term is unquoted (`好的 "谢谢"` keeps `好的`).
+    """
+    per, _total = _census(_QUOTED.sub(' ', text))
+    return any(n for script, n in per.items() if script not in scripts)
+
+
 def prose(text, own=None):
     """The text without code and quotations: a code block or a cited sentence is not a reply's language.
 
@@ -281,13 +296,16 @@ def drift_detail(text, scripts):
     if any(s in SPACELESS for s in scripts):
         # that helper returns prose: one pass, not two, and it is told the owner's scripts so a quotation in the
         # owner's own language stays in the census (`_strip_quoted`)
-        per, total = _census(_without_borrowed(text, scripts))
+        body = _without_borrowed(text, scripts)
     else:
-        per, total = units(text, scripts)
+        body = prose(text, scripts)
+    per, total = _census(body)
     foreign = {s: n for s, n in per.items() if s not in scripts}
     other = sum(foreign.values())
     own = total - other
     if not other or other < WHOLE_MIN_UNITS or (own >= 2 and total < MIN_UNITS):
+        return None
+    if own < 2 and not _unquoted_foreign(body, scripts):
         return None
     if other / total <= OTHER_SHARE:
         return None
@@ -504,6 +522,10 @@ def derive(prompts):
     'Translate this into English: Привет, мир.…'])` returned Russian, so a later goal in another script renamed
     an English session and nudged its replies. Latin names no language (below), but it is an
     answer, and this is the same first-decisive-prefix rule read in the other direction.
+
+    The pin is deliberate and has a cost: an owner who starts in English and then writes eight Chinese work
+    goals keeps the default, because the Latin prefix named the session first. `agent language --to Chinese`
+    sets it, and the same is true of any later switch — the setting, not a new goal, is what renames a session.
 
     Read as letters over prose: an owner who writes English around a pasted line in another script is English,
     and one excerpt cannot name the session (a wrong name changes the prompt and nudges every reply of it).
