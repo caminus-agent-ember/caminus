@@ -9360,7 +9360,8 @@ for line in sys.stdin:
                               ('plain_text_pause',dict()),('emergency_stop',dict())):
                 gid=rt.store.enqueue('Judge me.');rt.store.update(gid,done_check='x',state='working')
                 rt.store.event('tool_result',dict(name='early_tool',call_id='c1',result=dict(output='before')),gid)
-                rt.store.event('judged',dict(verdict='unmet',reason='the stopped episode'),gid)
+                # a verdict `judged` really carries, so only the episode bound can drop this row (#383 re-review P2)
+                rt.store.event('judged',dict(verdict='not_yet',reason='the stopped episode'),gid)
                 with rt.store.transaction():
                     rt.store.update(gid,state='paused',error='stop')
                     rt.store.event(kind,data,gid)
