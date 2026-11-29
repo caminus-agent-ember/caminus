@@ -1,6 +1,6 @@
-"""Host-to-card weight uploads of the qwen35 engines (engine/q35_dense.py and engine/q35_moe.py one card,
-engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind one switch,
-with a check of every copy and an optional upload log.
+"""Host-to-card weight uploads of the own-code engines (engine/q35_dense.py, engine/q35_moe.py and engine/q3moe_one.py
+one card, engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind
+one switch, with a check of every copy and an optional upload log.
 
 CAMINUS_H2D picks how a host array reaches a card (default pinned, one card and two):
   pinned    one persistent pinned staging buffer per card, CHUNK bytes: numpy copies a chunk of the source into it, copy_
@@ -113,6 +113,23 @@ def word_sum(t):
     if b.numel() > nw * 4:
         tot += host_word_sum(b[nw * 4:].cpu().numpy())
     return tot
+
+
+def block_sums(blocks, bare, state, what, mats):
+    """an engine's weight fingerprint over its blocks (a list of dicts, one per layer): {name: word_sum} of every matrix
+    (mats(il, key, value) -> {name: card tensor}, None when the value is not one) and every bare tensor named in bare
+    (key -> its name after 'blk.N.'); a bare tensor in neither bare nor state is refused (a weight the fingerprint
+    would miss). The engines add their tensors outside the blocks"""
+    out = {}
+    for il, d in enumerate(blocks):
+        for k, v in d.items():
+            m = mats(il, k, v)
+            if m: out.update({n: word_sum(t) for n, t in m.items()})
+            elif isinstance(v, torch.Tensor):
+                if k in bare: out[f'blk.{il}.{bare[k]}'] = word_sum(v)
+                elif k not in state:
+                    raise ValueError(f'{what}.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state (STATE)')
+    return out
 
 
 def host_word_sum(a):

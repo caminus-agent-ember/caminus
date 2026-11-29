@@ -23,6 +23,10 @@ torch.cuda calls (every tensor in host memory; the stand-in copy to a card makes
     (stderr line, retries / bad counters), RETRIES + 1 bad copies refuse with UploadMismatch, the check off passes it;
     CAMINUS_UPLOAD_CHECK's values; weight_sums covers every uploaded weight (bare norms and GDN vectors included) and
     check_sums refuses a weight changed after its checked upload
+  - Q3MoEOne (the one-card qwen3moe engine) on its tiny model: every file tensor through the uploader in each arm (the
+    default pinned), each layer's qk_par equal to the norms as gguf-py reads them plus the scalars (a norm not F32 [hd]
+    refused), gu_rs's expected sum equal to its card sum, weight_sums covering them all and equal to the checked sums, a
+    stray bare tensor refused, a router changed on the card refused
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q35_upload_cpu.py --scratch DIR"""
 import argparse, contextlib, os, sys, types
@@ -573,6 +577,62 @@ check(cover and changed and stray,
       f'equal to the copy check\'s sums and to host_sums; check_sums refuses a weight changed after its checked upload; a '
       f'bare block tensor neither weight nor state is refused')
 del m
+
+# ---- the one-card qwen3moe engine (Q3MoEOne) through the uploader ---------------------------------------------------------
+import tiny_q3m
+from caminus.engine.q3moe_one import Q3MoEOne, SCALES, qk_par_host
+from caminus import config as _config; _config.ensure_gguf()
+from gguf import GGUFReader                                                             # noqa: E402
+P_3 = os.path.join(A.scratch, 'tiny-q3m.gguf'); tiny_q3m.write(P_3)
+
+
+def tensors_q3m(m):
+    ws = m.weight_sums(); return ws, {n: m.h2d.sums.get(n) for n in ws}
+
+
+got3, modes3 = {}, {}
+_is_cuda = torch.Tensor.is_cuda
+torch.Tensor.is_cuda = property(lambda self: True)                                             # (its tape's checks)
+for arm in ('pageable', 'pinned', None):
+    upload.TRACE = []; N_TO[0] = 0
+    with env(CAMINUS_H2D=arm, CAMINUS_UPLOAD_CHECK=None): m3 = Q3MoEOne(P_3, max_ctx=64, vram_check=False, link_keepalive=False)
+    got3[arm] = tensors_q3m(m3); modes3[arm] = (m3.h2d.mode, m3.h2d.n_up, sum(m3.h2d.fills), N_TO[0])
+    if arm == 'pinned': ord3 = order_ok(upload.TRACE, m3.devs) and N_TO[0] == 0
+    if arm is None:
+        ws3 = got3[arm][0]; F3 = m3.F
+        names = {t.name for t in F3.tensors}
+        own3 = {f'blk.{i}.attn_qk_par' for i in range(m3.nl)}                    # (uploaded under its own name)
+        cover3 = (set(m3.h2d.sums) == set(ws3) and all(m3.h2d.sums[n] == ws3[n] for n in ws3)
+                  and {n.split(SCALES)[0] for n in ws3} == names | own3)
+        GR = {t.name: np.asarray(t.data, np.float32) for t in GGUFReader(P_3, 'r').tensors if 'norm' in t.name}   # (gguf-py: another reader)
+        qk3 = all(bytes(m3.L[i]['qk_par'].numpy()) == np.concatenate([GR[f'blk.{i}.attn_q_norm.weight'].ravel(),
+                  GR[f'blk.{i}.attn_k_norm.weight'].ravel(), np.array([m3.theta_scale, m3.eps], np.float32)]).tobytes()
+                  for i in range(m3.nl))
+        try: qk_par_host(F3, 0, m3.hd + 1, m3.theta_scale, m3.eps, None, 'test'); qk3 = False   # (a norm not F32 [hd]: refused)
+        except ValueError as e: qk3 = qk3 and 'attn_q_norm' in str(e)
+        # gu_rs (no CPU model has row scales): the engine's own rule on two checked uploads of float32 scales
+        rng3 = np.random.default_rng(5); d0 = dict(m3.L[0])
+        for r in ('ffn_gate_exps', 'ffn_up_exps'):
+            d0[r] = d0[r][:4] + (m3.h2d.up(rng3.standard_normal(37).astype(np.float32), f'blk.0.{r}.weight{SCALES}', 0, 'vec'),)
+        m3._gu_rs(0, d0)
+        gu3 = upload.word_sum(d0['gu_rs']) == m3.h2d.sums['blk.0.gu_rs'] and d0['gu_rs'].numel() == 74
+        m3.L[0]['stray'] = torch.zeros(4)
+        try: m3.weight_sums(); stray3 = False
+        except ValueError as e: stray3 = 'stray' in str(e)
+        del m3.L[0]['stray']
+        r0 = m3.L[0]['router'].view(-1); keep = float(r0[0]); r0[0] = keep + 1.0   # (the router changed on the card)
+        try: m3.h2d.check_sums(m3.weight_sums()); chg3 = False
+        except UploadMismatch as e: chg3 = 'blk.0.ffn_gate_inp.weight' in str(e)
+        r0[0] = keep
+    del m3
+upload.TRACE = None; torch.Tensor.is_cuda = _is_cuda
+check(got3['pageable'] == got3['pinned'] == got3[None] and modes3[None][0] == 'pinned' and ord3 and modes3['pageable'][3] == modes3['pageable'][1]
+      and cover3 and qk3 and gu3 and stray3 and chg3,
+      f'Q3MoEOne: every tensor of the file reaches the card through the uploader (pageable, pinned and the default, pinned: '
+      f'the same sums; pinned stages every byte and syncs before each refill: {modes3}); weight_sums covers every file '
+      f'tensor (norms, router, head, embedding) and each qk_par (equal to the norms as gguf-py reads them plus the scalars; '
+      f'a norm not F32 [hd] refused), and equals the checked sums; gu_rs\'s expected sum (its two checked parts\') equals '
+      f'its card sum; a stray bare tensor is refused; a router changed on the card is refused by name')
 
 print('RESULT', 'PASS' if ok else 'FAIL')
 sys.exit(0 if ok else 1)
