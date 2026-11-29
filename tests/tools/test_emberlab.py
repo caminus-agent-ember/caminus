@@ -134,6 +134,13 @@ out2 = S / 'ab'
 p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(arms), '--only', 'edit,read', '--out', str(out2))
 c = report.compare(report.load(out2), 'base', 'b')
 check(p.returncode == 0 and c['verdict'].startswith('no difference'), f'compare: same runs on two arms: {c["verdict"]}')
+# an arm's own --config can select a billed brain, and `run` has no --approve-paid: the line it prints before spending
+# must name that arm, or a run bills while its own header says only the --brain (#385 review, Opus P1)
+arms.write_text(json.dumps({'base': {}, 'b': {'config': {'endpoint': 'https://relay.invalid/v1', 'relay': True}}}))
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(arms), '--only', 'edit', '--repeats', '1',
+        '--host', 'local', '--unsafe-local', '--out', str(S / 'ab-paid'))
+check('billed through the relay: arm b (endpoint, relay)' in p.stdout and '2 runs (2 to do)' in p.stdout,
+      f'compare: a billed brain an arm config carries is named before the run spends ({p.stdout.splitlines()[:1]})')
 mk = lambda brain, arm, n, ok, false=0: [dict(id=f'{brain}{arm}{i}', brain=brain, arm=arm, repeat=i, task='t', check=i < ok,
                                              finished=i < ok + false, false_completion=ok <= i < ok + false) for i in range(n)]
 v = lambda rows: report.compare(rows, 'A', 'B')['verdict']
