@@ -916,7 +916,8 @@ class Runtime:
         self._out_boost = {}     # goal -> a larger output limit for the retry of a cut-off reply (paid brains)
         self._gate_dirty, self._gate_last = set(), {}   # goals whose files changed this turn; the last gate result
         self._gate_slow = {}
-        self._held = {}          # goal -> when an Esc interrupted its turn: it waits for the human's message     # goal -> when a slow per-turn gate last ran, or 'off' after a timeout
+        self._held = {}          # goal -> when an Esc interrupted its turn: it waits for the human's message
+        self._park_after = {}    # goal -> a wait=false delegate's handle, held until this reply's last call is out     # goal -> when a slow per-turn gate last ran, or 'off' after a timeout
         self.free = FreeTime(self)
         self.advisor = Advisor(self)
         self.eyes = Eyes(self)        # describes an image a brain without vision reads
@@ -2079,18 +2080,25 @@ class Runtime:
             with self.store.transaction():
                 if self.store.goal(action['goal'])['state'] != 'cancelled':
                     self.store.update(action['goal'], state='waiting_plan')
-        elif action['name'] == 'delegate' and parked and 'error' not in result:
-            # wait=false: nothing to do until the children report; settle wakes this goal with their reports.
-            # Park only once this reply's calls are all dispatched: parked on the first of them, the parent never
-            # dispatched the rest until a child finished, so a batch of children ran one at a time (#384 review).
-            if not self.store.actions(action['goal']):
-                delegate.park(self, action['goal'], result)
         elif action['name'] == 'finish' and result.get('pause'):
             # the judge found it impossible, or refused it too often: a person decides
             with self.store.transaction():
                 if self.store.goal(action['goal'])['state'] != 'cancelled':
                     self.store.update(action['goal'], state='paused', error=result['pause'])
                     self.store.event('report', dict(level='need_you', text=result['pause']), action['goal'])
+        # A wait=false delegate parks the goal, but only once this reply's calls are all dispatched: parked on the
+        # first of them, the parent never dispatched the rest until a child had finished, so a batch ran one at a
+        # time. And the park has to be tried after EVERY dispatched call, not only a delegate's: a reply shaped
+        # [delegate(wait:false), read] marked the delegate done with `read` still pending, so the check never saw an
+        # empty queue and the parent stayed `working` with a live child - one goal per pass, the parent's turn first,
+        # so the child was never ticked, `finish` refused forever, and the daemon paid a turn a pass until the
+        # same-call watchdog paused it (#384 review P1). The handle waits here for the call that empties the queue.
+        pending = self._park_after
+        if parked and 'error' not in result:
+            pending[action['goal']] = result
+        if action['goal'] in pending and not self.store.actions(action['goal']):
+            handle = pending.pop(action['goal'])
+            delegate.park(self, action['goal'], handle)
         return True
 
     def _restate_goal(self, gid, messages):

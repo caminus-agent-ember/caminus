@@ -3927,6 +3927,42 @@ for line in sys.stdin:
         results=[e['data']['result'] for e in events if e['kind']=='tool_result' and e['data'].get('name')=='collect']
         self.assertEqual({c['outcome'] for c in results[0]['children']},{'completed'})
 
+    def test_a_background_child_parked_after_a_later_call_in_the_same_reply_runs(self):
+        # #384 re-review P1: the park was evaluated only while the action being dispatched was the delegate, so a
+        # reply shaped [delegate(wait:false), read] marked the delegate done with `read` still pending and no later
+        # call ever tried the park. The parent stayed `working` with a live child; the daemon runs one goal per
+        # pass and the parent's position is lower, so the child was never ticked, `finish` was refused forever, and
+        # the parent paid a turn a pass until the watchdog paused it. The park must be tried after every dispatched
+        # call, on the one that empties the queue.
+        (self.home/'a.txt').write_text('alpha\nbeta\n')
+        self.gates_on()
+        batch=dict(role='assistant',content='',tool_calls=[
+            dict(id='call-'+uuid.uuid4().hex,type='function',
+                 function=dict(name='delegate',arguments=json.dumps(dict(task='Quote the second line of a.txt.',
+                                                                        done_check='a.txt line 2 is quoted',wait=False)))),
+            dict(id='call-'+uuid.uuid4().hex,type='function',
+                 function=dict(name='read',arguments=json.dumps(dict(path='a.txt'))))])
+        self.replies(
+            call('define_done',dict(check='the child quoted a.txt line 2')),
+            batch,
+            # a.txt's child
+            call('define_done',dict(check='a.txt second line is quoted')),
+            call('terminal',dict(command='sed -n 2p a.txt')),
+            call('verify',dict(evidence='sed printed beta')),
+            call('finish',dict(summary='a.txt line 2 is beta.')),
+            # the parent, woken with the report
+            call('collect',dict()),
+            call('verify',dict(evidence='collect shows the child completed')),
+            call('finish',dict(summary='The child quoted beta.')))
+        goal=self.cmd('once',['--goal','Have a child quote a.txt.'])
+        events=[e for e in self.cmd('events')]
+        parked=[e for e in events if e['kind']=='delegate_parked']
+        self.assertEqual(len(parked),1,'the parent parked once its reply was dispatched, not never')
+        self.assertEqual(goal['state'],'completed','the parked parent was woken by the report and finished')
+        results=[e['data']['result'] for e in events if e['kind']=='tool_result' and e['data'].get('name')=='collect']
+        self.assertEqual({c['outcome'] for c in results[0]['children']},{'completed'},
+                         'the child actually ran and reported, rather than being starved behind the parent')
+
     def test_park_leaves_a_paused_parent_paused(self):
         # #384 review P2: park() moved any parent that was not cancelled to waiting_children, so a pause that
         # landed between the action's dispatch and the park (a person's, or the watchdog's) was lifted and settle
