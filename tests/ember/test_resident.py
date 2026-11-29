@@ -3948,6 +3948,38 @@ for line in sys.stdin:
             self.assertIs(rt.brains.choose(parent),resident,'and the parent\'s next turn chooses it')
         finally:rt.mail.close();rt.store.close()
 
+    def test_the_turn_that_crosses_a_delegates_cap_is_its_last_and_runs_no_call(self):
+        # #384 review P2 (second round): capped() is a pre-check, and the ledger is written after the turn, so a
+        # child whose ledger crossed its cap on a turn ran that whole turn out and only paused at the top of the
+        # next tick - one turn past the cap, with the calls it asked for left queued. `_tick` re-checks right
+        # after note_spend now: the crossing turn is the last one, and nothing it asked for runs.
+        from caminus.ember.resident import delegate
+        from caminus.ember.resident.model import remember_prices
+        remember_prices('zai-org/GLM-5.2',dict(input=1.0,output=2.0))
+        class Brain:
+            config=dict(model='zai-org/GLM-5.2');remote=True;last_call={}
+            last_usage=dict(prompt_tokens=300,completion_tokens=100)
+            def context_size(self):return 65536
+            def tokens(self,m,t):return len(json.dumps([m,t]))//4
+            def complete(self,messages,tools=None,max_tokens=None,on_delta=None,**k):
+                return call('write',dict(path='target.txt',content='x'))
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate',max_steps=8)
+            rt.store.delegate_add(child,parent,'','','worker',0.5,permissions='write')
+            rt.delegate_caps[child]=0.5
+            rt.delegate_models[child]=Brain()
+            rt.store.delegate_spend(child,0.4999,0)     # this turn's $0.0005 crosses the $0.50 cap
+            rt._tick(child)
+            g=rt.store.goal(child)
+            self.assertEqual(g['state'],'paused','the crossing turn is the last one: paused in that same tick')
+            self.assertIn('delegate spend cap reached',g['error'])
+            self.assertFalse((self.home/'target.txt').exists(),'no call of the crossing turn ran')
+            ran=[e for e in rt.store.events() if e['kind']=='tool_result' and e.get('goal')==child]
+            self.assertEqual(ran,[],'nothing the crossing turn asked for was executed')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_paid_child_must_be_priceable_and_gets_its_entrys_limits(self):
         # #384 review: _brain built the child's config by hand - it kept the parent's max_tokens and never read the
         # entry's output cap or effort levels - and every paid remote child was accepted, so a child whose price the

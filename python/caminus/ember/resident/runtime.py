@@ -2947,6 +2947,12 @@ class Runtime:
             self.brains.account(gid)
             usd, allowance = self._meter(gid)
             delegate.note_spend(self, gid, usd, allowance)   # the child's own ledger counts toward its cap
+            if gid in self.delegate_caps and delegate.capped(self, gid):
+                # The turn that crossed the cap is the last one: it is paid for, its ledger is written, and the
+                # child pauses now instead of at the top of the next tick. Its reply is dropped unexecuted - the
+                # tool calls in it were queued as actions for the next tick, and `_tick`'s pre-check would only
+                # stop them there (#384 review P2: no call of the crossing turn runs).
+                return True
             if self.store.goal(gid)['state']=='cancelled':
                 return True
             self.retry.pop(gid,None)
