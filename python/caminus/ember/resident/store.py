@@ -37,20 +37,22 @@ def from_human(source):
 
 
 # The same rule as SQL, for the two queries that must pick the human's row out of the inbox (unsend, and the
-# interrupt hold): `source` when the column has it, and for a row written before it, the two shapes every
-# non-human writer has always used — a leading `[` (every harness note) or mail.py's peer prefix. Callers bind
-# `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
+# interrupt hold). `source` alone decides for every row written since the column existed; the text shapes — a
+# leading `[` (every harness note) or mail.py's peer prefix — are consulted only for a row still at the column
+# default `''`, which now means "written before the column existed" and nothing else (#390 review, Ember P2).
+# Callers bind `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
 #
-# Known limit, and why `kind` cannot narrow it: the leading `[` clause applies to every row, so a human row whose
-# text starts with `[` (a pasted log line, a message opening `[WIP]`, the same text submitted twice) reads as a
-# harness note here - when it was written does not matter, only its first character. Up-arrow will not withdraw
-# it and a held interrupt will not lift on it. The clause is kept for rows written before `source` existed, the
-# only rows the rule was added for; narrowing it to `source=''` would fix the new ones but not those, and every
-# pre-column writer used `nudge` for both
-# meanings — harness notes (runtime.py:732/1960/2046/2065, agenda.py:86, cli.py:1103/1158) and the human's own
-# plan-approval and submitted text (cli.py:1297) — so a kind test would move the misread, not remove it. Only
-# pre-column rows can be affected; every writer labels `source` explicitly now.
-HUMAN_ROWS = ("source NOT IN (%s) AND substr(text,1,1)!='[' AND substr(text,1,?)!=?"
+# Why the shapes cannot be dropped for those rows: `kind` cannot tell them apart, because every pre-column
+# writer used `nudge` for both meanings — harness notes (runtime.py:732/1960/2046/2065, agenda.py:86,
+# cli.py:1103/1158) and the human's own plan-approval and submitted text (cli.py:1297). The migration's
+# `_label_old_rows` writes the same answer into the column once, so these two queries and `from_human` agree.
+#
+# Why new human rows are exempt: a human row whose text starts with `[` (a pasted log line, a message opening
+# `[WIP]`) used to read as a harness note here, so up-arrow would not withdraw it and a held interrupt would not
+# lift on it. Every writer now files the owner's words as `HUMAN` ('human'), which is not `''`, so the bracket
+# rule no longer fires on anything written since the column existed.
+HUMAN = 'human'   # what every writer files the owner's own words as; `''` is only a pre-column row now
+HUMAN_ROWS = ("source NOT IN (%s) AND (source!='' OR (substr(text,1,1)!='[' AND substr(text,1,?)!=?))"
               % ','.join("'%s'" % s for s in NOT_THE_HUMAN))
 
 
@@ -332,10 +334,23 @@ class Store:
             # the index's own `fresh` check is read under the lock, but its BUILD is deliberately outside it
             fresh = not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='history_fts'").fetchone()
         # history_search: a full-text index over the events that are history. A database from before it is
-        # indexed once, here, from its events. `CREATE VIRTUAL TABLE IF NOT EXISTS` is safe outside the
-        # transaction (a second opener that lost the race finds the table there and does not build), and
-        # each INSERT autocommits, so a build over a large events table never holds the write lock that
-        # every other opener waits on (#390 review, Ember P3 on the migration's scope).
+        # indexed once, here, from its events. Each INSERT autocommits, so a build over a large events table
+        # never holds the write lock that every other opener waits on (#390 review, Ember P3 on the
+        # migration's scope). The build itself is `_build_history_fts`, and it is safe to run twice.
+        self._build_history_fts(fresh)
+
+    def _build_history_fts(self, fresh):
+        """Create the history index if it is missing and, when `fresh` says this opener saw it missing, fill it
+        from `events`.
+
+        The backfill MUST be idempotent. `fresh` is snapshotted under the write lock, but the CREATE and the
+        INSERTs run after that lock is released, so two processes opening a pre-FTS database at once (the
+        resident daemon and the CLI, the normal case) both snapshot `fresh=True` before either creates the
+        table, and both build. FTS5 enforces rowid uniqueness, and a plain `INSERT` of a rowid the other opener
+        already wrote raised `IntegrityError: constraint failed` straight out of `Store.__init__` (#390 review,
+        Ember P1). `INSERT OR IGNORE` makes the loser's pass a no-op whether it lost the CREATE or merely
+        interleaved with it; the surviving rows are identical either way, so no event is lost and no row is
+        counted twice."""
         self.db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5('
                         'text, goal UNINDEXED, kind UNINDEXED, seq UNINDEXED)')
         if fresh:
@@ -345,8 +360,8 @@ class Store:
                 except ValueError:
                     continue
                 if text:
-                    self.db.execute('INSERT INTO history_fts(rowid,text,goal,kind,seq) VALUES(?,?,?,?,?)',
-                                    (r['seq'], text, r['goal'], r['kind'], r['seq']))
+                    self.db.execute('INSERT OR IGNORE INTO history_fts(rowid,text,goal,kind,seq) '
+                                    'VALUES(?,?,?,?,?)', (r['seq'], text, r['goal'], r['kind'], r['seq']))
 
     def _label_old_rows(self, table):
         """Give the rows filed before `source` existed the label their text shape has always carried.
@@ -359,15 +374,18 @@ class Store:
 
         The two shapes are the ones the pre-column writers used: every harness note started with `[` (`[gate]`,
         `[scheduled wake-up]`, `[advisor]`, `[harness]`, `[answer to your ...]`), and `mail.py` opens a peer's
-        text with `PEER_PREFIX`. Everything else stays `''`, which is what it was: the human's.
+        text with `PEER_PREFIX`. Everything else was the human's, and is written `HUMAN` here — not left at the
+        column default — so that `''` afterwards means exactly "a pre-column row nothing has labelled yet" and
+        the text-shape rule in `HUMAN_ROWS` never touches a row written since (#390 review, Ember P2).
 
         Only the opener that ADDED the column backfills. Running it on every open would relabel a human row
-        written since, whose text happens to start with `[` (a pasted log line): the same limit `HUMAN_ROWS`
-        documents, but here it would be permanent and would spread to every later reader.
+        written since, whose text happens to start with `[` (a pasted log line) — and there are none left to
+        catch anyway, because every writer files the owner's words as `HUMAN`.
         """
         self.db.execute("UPDATE " + table + " SET source='harness' WHERE source='' AND substr(text,1,1)='['")
         self.db.execute("UPDATE " + table + " SET source='peer' WHERE source='' AND substr(text,1,?)=?",
                         (len(PEER_PREFIX), PEER_PREFIX))
+        self.db.execute("UPDATE " + table + " SET source=? WHERE source=''", (HUMAN,))
 
     def update(self, gid, **fields):
         allowed = {'state', 'messages', 'summary', 'error', 'steps', 'step_limit', 'deadline',
@@ -383,8 +401,11 @@ class Store:
         sql = ','.join(k + '=?' for k in fields)
         self.db.execute('UPDATE goals SET ' + sql + ' WHERE id=?', [*fields.values(), gid])
 
-    def add_steer(self, gid, text, kind='steer', source=''):
-        """Keep the human's words verbatim at goal level, and return the id it was filed under."""
+    def add_steer(self, gid, text, kind='steer', source=HUMAN):
+        """Keep the words verbatim at goal level, and return the id it was filed under.
+
+        The default is `HUMAN`: every caller that files a row without naming a source is filing the owner's
+        words, and `''` now means a pre-column row (#390 review, Ember P2)."""
         cur = self.db.execute('INSERT INTO steers(goal,text,ts,kind,source) VALUES(?,?,?,?,?)',
                               (gid, text, time.time(), kind, source or ''))
         return cur.lastrowid

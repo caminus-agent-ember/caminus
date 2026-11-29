@@ -13,7 +13,7 @@ import sys
 import uuid
 
 from .model import Model, ModelError, ModelTruncated, ModelContextError, Cancelled, remember_prices, price, price_row
-from .store import log_failure, todo_mark, Store, atomic_json, from_human, HUMAN_ROWS, PEER_PREFIX
+from .store import log_failure, todo_mark, Store, atomic_json, from_human, HUMAN, HUMAN_ROWS, PEER_PREFIX
 from .terminal import Terminal
 from .mail import Mail
 from . import approval, discovery
@@ -773,7 +773,7 @@ class Runtime:
             # and restated after a compaction as "not words your human said", so "dev, not main" never reached
             # either. `by: timeout` is the runtime withdrawing its own request (nobody answered), which stays the
             # harness's note (#390 review, Opus P2).
-            source = 'harness' if result.get('by') == 'timeout' else ''
+            source = 'harness' if result.get('by') == 'timeout' else HUMAN
             with self.store.transaction():
                 self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
                                       (gid, text, 'nudge', source))
@@ -857,10 +857,10 @@ class Runtime:
             instead = (result.get('answer') or '').strip() if result['decision'] == 'denied' else ''
             if instead:
                 # "No, do this instead": the instruction is a steer on the goal, so it wins over older instructions.
-                # "No, do this instead" is the owner speaking: `''` is the human's `source` (store.NOT_THE_HUMAN
-                # names the others).
+                # "No, do this instead" is the owner speaking, filed `HUMAN` — not `''`, which now means a
+                # pre-column row (#390 review, Ember P2).
                 self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                      (action['goal'], instead, 'steer', ''))
+                                      (action['goal'], instead, 'steer', HUMAN))
                 self.store.event('user_message', dict(text=instead, kind='steer', via='denial'), action['goal'])
                 result = dict(result, instead=instead,
                               note='denied; your human said what to do instead (also delivered as a steer)')

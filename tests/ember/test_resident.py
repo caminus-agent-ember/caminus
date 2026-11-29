@@ -2633,6 +2633,47 @@ for line in sys.stdin:
         try:self.assertTrue(rt.memory.search('flux capacitor')['hits'])
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_second_opener_that_lost_the_history_index_race_builds_nothing_twice(self):
+        # #390 review, Ember P1: `fresh` is snapshotted under the write lock, but the CREATE and the backfill
+        # run after that lock is released, so two processes opening a pre-FTS database at once (the resident
+        # daemon and the CLI) both see it missing and both build. FTS5 enforces rowid uniqueness, so the
+        # loser's first `INSERT` of a rowid the winner had written raised `IntegrityError: constraint failed`
+        # straight out of `Store.__init__`. `_build_history_fts(True)` is exactly one such opener's pass, so
+        # running it twice is the race: the second must be a no-op, not a crash, and must not double-index.
+        s=Store(self.home/'ftsrace')
+        try:
+            gid=s.enqueue('A goal with history.')
+            s.event('assistant',dict(content='the flux capacitor needs a rebuild'),gid)
+            s.db.execute('DROP TABLE history_fts')
+            s._build_history_fts(True)      # the opener that won the CREATE
+            s._build_history_fts(True)      # the one that lost it, still holding `fresh=True`
+            hits=s.db.execute("SELECT seq FROM history_fts WHERE history_fts MATCH 'capacitor'").fetchall()
+            self.assertEqual(len(hits),1,'each event is indexed once, not twice')
+        finally:
+            s.close()
+
+    def test_a_human_message_that_starts_with_a_bracket_is_still_withdrawable(self):
+        # #390 review, Ember P2: `HUMAN_ROWS` applied the leading-`[` rule to every row, so a human steer whose
+        # text starts with `[` (a pasted log line, `[WIP] not finished`) read as a harness note: up-arrow would
+        # not withdraw it and a held interrupt would not lift on it. Every writer files the owner's words as
+        # `HUMAN` ('human') now, and the shape rule covers only a pre-column row still at the column default.
+        gid=self.cmd('send',['a goal'])['id']
+        pasted='[2026-11-28] build failed: see log'
+        self.cmd('send',[pasted,'--goal-id',gid,'--steer'])
+        rt=Runtime(self.home)
+        try:
+            row=rt.store.db.execute('SELECT source FROM inbox WHERE goal=? AND consumed=0',(gid,)).fetchone()
+            self.assertEqual(row['source'],'human',"the owner's own message is labelled, not left at the default")
+            self.assertEqual(rt.store.unsend(gid),(gid,pasted),
+                             'a human message that starts with `[` is still theirs to withdraw')
+            # and the interrupt hold: the same message lifts it
+            self.cmd('send',['[WIP] not finished','--goal-id',gid,'--steer'])
+            self.replies(dict(role='assistant',content='noted'))
+            rt._held[gid]=time.time()
+            self.assertTrue(rt._tick(gid),'a human message that starts with `[` lifts the interrupt hold')
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_sim_records_a_prediction_observes_it_and_exports_jsonl(self):
         # issue #341: a structured record before a harness change, carrying the brain that wrote it; the
         # observation after CI is a new version of the same id; the log is searchable, exportable as JSONL,
@@ -3489,9 +3530,9 @@ for line in sys.stdin:
         # outcome that matters: the owner answering. `judge.evidence` dropped it from HUMAN STEERS and
         # `_restate_goal` restated "dev, not main" under "not words your human said", so after a compaction the
         # constraint was gone and the finish judge never saw it (#390 review, Opus P2). The owner's answer is the
-        # human speaking now (`source=''`); a request the runtime withdrew for silence (`by: timeout`) is still
-        # the loop's own note. The restate loop also names the default kind in the same tuple as the label, so the
-        # cases cannot drift apart.
+        # human speaking now (`source='human'`, the same label a steer the owner sends gets); a request the
+        # runtime withdrew for silence (`by: timeout`) is still the loop's own note. The restate loop also names
+        # the default kind in the same tuple as the label, so the cases cannot drift apart.
         rt=Runtime(self.home)
         try:
             gid=rt.store.enqueue('Open the pull request against ember-next.')
@@ -3509,7 +3550,7 @@ for line in sys.stdin:
             rows={r['text'].split(']')[0].lstrip('['):r['source'] for r in
                   rt.store.db.execute('SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,))}
             self.assertIn('answer to your question '+answered,rows)
-            self.assertEqual(rows['answer to your question '+answered],'',
+            self.assertEqual(rows['answer to your question '+answered],'human',
                              'the owner answering is the human speaking')
             # the unanswered one took its quiet branch (`_bridge` returned it, nothing filed): drive the road the
             # expiry actually takes, the row `poll_requests` writes when `_bridge` says `by: timeout`
@@ -10564,9 +10605,9 @@ for line in sys.stdin:
         try:
             inbox=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM inbox ORDER BY id')]
             steers=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM steers ORDER BY id')]
-            self.assertEqual([src for _,src in inbox],['','harness','peer','harness'],
-                             'a harness note is the harness, a peer is a peer, the human stays the human')
-            self.assertEqual([src for _,src in steers],['','harness','peer'])
+            self.assertEqual([src for _,src in inbox],['human','harness','peer','harness'],
+                             'a harness note is the harness, a peer is a peer, the human is labelled human')
+            self.assertEqual([src for _,src in steers],['human','harness','peer'])
             self.assertTrue(from_human(inbox[0][1]),"the human's own row is still theirs")
             # the human's pasted-log row written now: a later open must not touch it
             s.db.execute("INSERT INTO inbox(goal,text) VALUES(?,?)",('g1','[2026-11-28] build failed: see log'))

@@ -15,7 +15,7 @@ import time
 import uuid
 
 from .runtime import Runtime, EXIT, PAUSED, runtime_lock
-from .store import Store, agent_home, atomic_json
+from .store import Store, agent_home, atomic_json, HUMAN
 from .terminal import alive
 from .mail import Mail
 from . import approval
@@ -1324,9 +1324,11 @@ def main(argv=None,stdin=None):
                     store.update(gid,state='working',error='')
                     text=planning.rejection_text(a.note)
                     verdict='revise'
-                # The owner decided the plan: `''` is the human's `source` (store.NOT_THE_HUMAN names the others).
+                # The owner decided the plan. Filed `HUMAN`, not `''`: the empty default now means "written
+                # before `source` existed", the only rows the text-shape rule in `HUMAN_ROWS` still covers
+                # (#390 review, Ember P2).
                 store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                 (gid,text,'nudge',''))
+                                 (gid,text,'nudge',HUMAN))
                 store.event('plan_' + ('approved' if a.action=='approve' else 'rejected'),
                             dict(note=(a.note or '').strip()),gid)
             emit(dict(goal=gid,plan=verdict,state=store.goal(gid)['state']),a.json)
@@ -1528,9 +1530,10 @@ def main(argv=None,stdin=None):
                         # saying `completed` disagreed with it - the same stale-field class resume_goal fixed
                         # (#383 review P2)
                         store.event('episode_resumed',dict(state='working'),a.goal_id)
-                    # The owner's own text: `''` is the human's `source` (store.NOT_THE_HUMAN names the others).
+                    # The owner's own text, filed `HUMAN` so the pre-column shape rule never touches it: a
+                    # pasted log line or a `[WIP]` message is still theirs to withdraw (#390 review, Ember P2).
                     store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                     (a.goal_id,text,'steer' if a.steer else 'nudge',''))
+                                     (a.goal_id,text,'steer' if a.steer else 'nudge',HUMAN))
                     store.event('user_message',dict(text=text,kind='steer' if a.steer else 'nudge'),a.goal_id)
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.
