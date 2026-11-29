@@ -952,7 +952,7 @@ class Runtime:
         budget - therefore rides after the history instead (see :meth:`context_message`). A memory write used
         to invalidate the cache at the first token and force a full re-read of the whole transcript."""
         return dict(role='system', content=render_prompt(self.home, sim=sim.enabled(self),
-                                                          delegate=bool(self.config.get('delegate', True))))
+                                                          delegate=delegate.switched_on(self)))
 
     def context_message(self,gid=None):
         """What the model knows about itself, delivered after the history so the cached prefix survives.
@@ -1447,6 +1447,12 @@ class Runtime:
         cp = self.store.checkpoint(cid)
         if not cp:
             raise ValueError('unknown checkpoint ' + str(cid))
+        if cp['goal'] != gid:
+            # a checkpoint belongs to the goal that took it: a child that names another goal's id must not put its
+            # paths back. A child's own checkpoints are confined to its worktree, so this needed an id it cannot
+            # get through its tools - but it was the one write a `write` child could aim outside its worktree
+            # (#384 review P3).
+            raise ValueError('checkpoint %s belongs to another goal' % cid)
         archive = self.home / 'checkpoints' / (cid + '.tar')
         if not archive.is_file():
             raise ValueError('the checkpoint archive is missing: ' + str(archive))

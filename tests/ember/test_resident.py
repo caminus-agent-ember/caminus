@@ -4027,6 +4027,41 @@ for line in sys.stdin:
         finally:
             os.chdir(old);rt.mail.close();rt.store.close()
 
+    def test_the_delegate_p3s_hold_their_edges(self):
+        # Three small edges the #384 review named, each fixed in the code and pinned here.
+        from caminus.ember.resident import delegate as dl
+        # (1) system() and tools() read the SAME switch, so `delegate: null` / `{}` (on, no role models) cannot
+        # offer the tool while hiding the DELEGATION rules the model is supposed to follow. The section's own
+        # heading is what the prompt carries, so assert on that through the real system() message.
+        for val in (None, {}, {'worker_model': 'x'}, True):
+            rt=Runtime(self.home)
+            try:
+                rt.config['delegate']=val
+                self.assertTrue(dl.switched_on(rt),'%r keeps delegate on' % (val,))
+                self.assertIn('## Delegation',rt.system()['content'],
+                              'the rules section is present whenever the tool is offered')
+                self.assertIn('delegate',[t['function']['name'] for t in rt.tools])
+            finally:rt.mail.close();rt.store.close()
+        rt=Runtime(self.home)
+        try:
+            rt.config['delegate']=False
+            self.assertFalse(dl.switched_on(rt),'false is the off switch')
+        finally:rt.mail.close();rt.store.close()
+        # (2) a rollback names only its own goal's checkpoint: another goal's id is refused, and the file stands
+        target=self.home/'held.txt';target.write_text('before\n')
+        rt=Runtime(self.home)
+        try:
+            mine=rt.store.enqueue('Mine.')
+            other=rt.store.enqueue('Someone else\'s.')
+            cid=rt._checkpoint(other,[str(target)],'theirs')['id']
+            target.write_text('after\n')
+            with self.assertRaises(ValueError) as ctx: rt._rollback(mine,cid)
+            self.assertIn('another goal',str(ctx.exception))
+            self.assertEqual(target.read_text(),'after\n','nothing was put back')
+            rt._rollback(other,cid)          # its own goal still may
+            self.assertEqual(target.read_text(),'before\n')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_watchdog_pauses_a_goal_over_its_token_budget(self):
         self.gates_on(['--token-budget','1'])
         self.replies()

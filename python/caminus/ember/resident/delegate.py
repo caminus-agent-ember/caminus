@@ -1076,7 +1076,10 @@ def settle(rt):
         # used to print it again with the row's older JSON (#384 review), so only a wake with nothing new at all
         # falls back to the newest rows whole.
         fresh = [r for r in rows if r['child'] not in shown]
-        for r in fresh or [r for r in rows[-8:] if r['child'] not in shown] or rows[-8:]:
+        # `fresh` empty means every row is already in `shown`, so filtering the window again cannot find one:
+        # the middle clause this used to carry (`[r for r in rows[-8:] if r['child'] not in shown]`) was empty
+        # by construction and read as load-bearing (#384 review P3).
+        for r in fresh or rows[-8:]:
             try:
                 rep = json.loads(r.get('report') or '{}')
             except ValueError:
