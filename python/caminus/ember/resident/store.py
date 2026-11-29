@@ -128,20 +128,22 @@ class Store:
             id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL,
             text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL DEFAULT 'nudge',
-            -- Who wrote the row: '' is the human, 'harness' the runtime's own loop note (a gate result, a drift
-            -- nudge, a truncation warning), 'peer' another resident's mail (data, not approval). `_answering` must
-            -- not read its own note as the human speaking: the plain-text pause resets otherwise. A row written
-            -- before the column existed has '' and is read by its text shape (`HUMAN_ROWS`, `from_human`).
+            -- Who wrote the row: 'human' the owner's own words, 'harness' the runtime's own loop note (a gate
+            -- result, a drift nudge, a truncation warning), 'peer' another resident's mail (data, not approval).
+            -- `_answering` must not read its own note as the human speaking: the plain-text pause resets
+            -- otherwise. A row written before the column existed has '' and is read by its text shape
+            -- (`HUMAN_ROWS`, `from_human`); no writer files '' any more (#390 review, Opus P3).
             source TEXT NOT NULL DEFAULT '');
           CREATE TABLE IF NOT EXISTS peer_deliveries(id TEXT PRIMARY KEY, goal TEXT, error TEXT);
           -- Every steer, verbatim and at goal level: compaction and the finish report must be able to
           -- quote what the human actually said, which a summarised transcript cannot.
           CREATE TABLE IF NOT EXISTS steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL,
                                             kind TEXT NOT NULL DEFAULT 'steer',
-                                            -- Who said it: '' the human, 'harness' the runtime's own note (a gate
-                                            -- result, the language nudge), 'peer' another resident's mail. A
-                                            -- compaction restates the human's words as theirs; anything else is
-                                            -- labelled as what it is.
+                                            -- Who said it: 'human' the owner's own words, 'harness' the runtime's
+                                            -- own note (a gate result, the language nudge), 'peer' another
+                                            -- resident's mail. A compaction restates the human's words as
+                                            -- theirs; anything else is labelled as what it is. A row written
+                                            -- before the column existed has '' and is read by its text shape.
                                             source TEXT NOT NULL DEFAULT '');
           -- Failures by signature, so "the same failure twice" is a fact about this call, not a mood.
           CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, goal TEXT, signature TEXT,
