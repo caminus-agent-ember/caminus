@@ -68,8 +68,12 @@ def cmd_run(a):
     host = hosts_mod.make(host_kind, out, runner.REPO)
     only = [k for k in (a.only or '').split(',') if k] or None
     runs = runner.plan(suite, bs, arms, a.repeats, only)
-    # a run that ended in error (an SSH drop, an upload failure, a brain outage) runs again; a finished one is skipped
-    done = {r['id'] for r in report_mod.load(out) if r.get('state') != 'error'} if not a.rerun else set()
+    # a run that ended in error (an SSH drop, an upload failure, a brain outage) runs again; a finished one is skipped.
+    # An error whose counterpart arm ran without one came with the arm, and is that arm's result: rerunning it would
+    # bill the same broken arm again for an answer the A/B already has (#385 review, Opus P2)
+    done = ({r['id'] for r in report_mod.load(out) if r.get('state') != 'error'}
+            | {i for i, c in report_mod.counted_errors(report_mod.load(out)).items() if c}
+            if not a.rerun else set())
     todo = [r for r in runs if r['id'] not in done]
     paid = [b.label() for b in bs if b.paid]
     print(f'{len(runs)} runs ({len(todo)} to do) on the {host_kind} host: suite {suite["name"]}, '
