@@ -1888,9 +1888,12 @@ class Runtime:
                 raise ValueError('propose_plan is for a plan-first goal (one sent with --plan); this goal can act '
                                  'directly, or ask your human with ask_user')
             # A delegate child (#342) is read-only and is one level deep: write, edit, ask_user, ask_root,
-            # github_handoff, a further delegate, a terminal command that changes anything and any terminal input
-            # or signal are refused here, before the tool runs, whatever the model asks for (delegate.py holds
-            # the list and the reason). A child's terminal also cannot use another goal's session (Terminal.call).
+            # github_handoff, a further delegate, and *any* terminal call (a read-only command included, input or
+            # signal) are refused here, before the tool runs, whatever the model asks for (delegate.py holds the
+            # list and the reason). The terminal is refused unconditionally, not just for changing commands: a
+            # filter cannot make a shell read-only (see delegate.refused), so a child reads inside sandbox
+            # instead, whose /work mount is read-only (#382 review, P2: this comment used to say "a terminal
+            # command that changes anything").
             if (child_refusal := delegate.refused(name, args)) and child_goal:
                 raise ValueError(child_refusal)
             # Step 8, the runtime half: a call that has already failed twice is not retried. The prompt
