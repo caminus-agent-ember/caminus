@@ -86,6 +86,11 @@ def wait(rt, gid, until, target='', timeout=300):
     g = rt.store.goal(gid) or {}
     deadline = g.get('deadline') or None
     if deadline and deadline - time.time() < 1:
+        # An answer already in the inbox is what this wait was for, so it is the answer even in the budget's last
+        # second (#382 review, P3): this used to say "the time budget is used up" over a message sitting
+        # unconsumed, and the goal paused with its answer unread.
+        if _inbox_count(rt, gid):
+            return dict(happened='a message arrived for this goal', waited_s=0)
         return dict(happened="the goal's time budget is used up", waited_s=0,
                     note='the goal pauses at its next step; do not wait again')
     seen_inbox = _inbox_count(rt, gid)
@@ -108,16 +113,19 @@ def wait(rt, gid, until, target='', timeout=300):
             return dict(happened='the goal is no longer in the store', waited_s=round(time.monotonic() - start, 1),
                         note='nothing left to wait for; check the goal before waiting again')
         deadline = row['deadline'] or None
-        if deadline is not None and deadline - time.time() < 1:
-            return dict(happened="the goal's time budget is used up",
-                        waited_s=round(time.monotonic() - start, 1),
-                        note='the goal pauses at its next step; do not wait again')
         if hasattr(rt, 'poll_requests'):
             rt.poll_requests(gid)             # an answer to a pending request is a message: it wakes this wait
         if check and (why := check()):
             return dict(happened=why, waited_s=round(time.monotonic() - start, 1))
         if _inbox_count(rt, gid) > seen_inbox:
             return dict(happened='a message arrived for this goal', waited_s=round(time.monotonic() - start, 1))
+        # The budget is checked after the events above, never before (#382 review, P3): a goal in its last second
+        # was told "the time budget is used up" while the answer it waited for already sat in its inbox, so the
+        # model was told the wrong thing about what happened and the answer waited for a resume.
+        if deadline is not None and deadline - time.time() < 1:
+            return dict(happened="the goal's time budget is used up",
+                        waited_s=round(time.monotonic() - start, 1),
+                        note='the goal pauses at its next step; do not wait again')
         if _cancelled(rt, gid):
             return dict(happened='the goal was cancelled', waited_s=round(time.monotonic() - start, 1))
         # the wait runs inside the daemon's loop: an emergency stop, a pause or an interrupt must not sit behind it

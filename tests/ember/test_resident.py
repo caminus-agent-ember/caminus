@@ -3191,6 +3191,42 @@ for line in sys.stdin:
             self.assertIn('time budget is used up',r['happened'])
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_wait_in_the_budgets_last_second_sees_the_answer_already_waiting(self):
+        # #382 review P3: the budget check ran before the inbox check, so a wait in a goal's last second returned
+        # "the time budget is used up" while the answer it was waiting for sat unconsumed in its inbox - the model
+        # was told the wrong thing about what happened, and the answer waited for a resume. Both budget sites now
+        # read the inbox first.
+        from caminus.ember.resident import housemate
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Wait.',max_seconds=30)
+            with rt.store.transaction():
+                rt.store.db.execute('UPDATE goals SET deadline=? WHERE id=?',(time.time()-.5,gid))
+            r=housemate.wait(rt,gid,'message',timeout=30)
+            self.assertIn('time budget is used up',r['happened'],'nothing waiting: the budget is the answer')
+            self.assertEqual(r['waited_s'],0)
+            with rt.store.transaction():
+                rt.store.db.execute('INSERT INTO inbox(goal,text) VALUES(?,?)',(gid,'the answer you waited for'))
+            r=housemate.wait(rt,gid,'message',timeout=30)
+            self.assertIn('a message arrived',r['happened'],
+                          'the answer that is already here is what happened, not the budget')
+            self.assertNotIn('time budget',r['happened'])
+            self.assertEqual(rt.store.db.execute('SELECT consumed FROM inbox WHERE goal=?',(gid,)).fetchone()[0],0,
+                             'the wait never consumes the message it reports')
+            # and inside the loop: a goal whose budget runs out while it waits, with the answer arriving in the
+            # same pass, reports the answer
+            late=rt.store.enqueue('Wait.',max_seconds=30)
+            def answer_and_expire():
+                import sqlite3
+                db=sqlite3.connect(self.home/'agent.sqlite3')
+                db.execute('INSERT INTO inbox(goal,text) VALUES(?,?)',(late,'late answer'))
+                db.execute('UPDATE goals SET deadline=? WHERE id=?',(time.time()-.5,late))
+                db.commit();db.close()
+            threading.Timer(0.2,answer_and_expire).start()
+            r=housemate.wait(rt,late,'message',timeout=20)
+            self.assertIn('a message arrived',r['happened'],'the message and the budget land together: the message is the answer')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_wait_re_reads_the_deadline_while_it_blocks(self):
         # the deadline was read once before the wait loop, so a budget the runtime extended or shortened mid-wait
         # went unseen until the (now stale) clipped wait returned (#382 review, rev-glm P2). A shortened one ends
@@ -3464,6 +3500,39 @@ for line in sys.stdin:
             self.assertEqual(rt.store.db.execute("SELECT count(*) FROM goals WHERE kind='delegate'").fetchone()[0],0)
         finally:rt.mail.close();rt.store.close()
 
+    def test_the_delegate_switch_takes_effect_on_a_running_daemon(self):
+        # #382 review P3: `_follow_config` copied only MODEL_KEYS, question_*, judge_model and `sim`, so a
+        # `delegate: false` written to config.json was invisible to a running resident - the off switch did not
+        # switch off until a restart, while every other policy key did. The old test set rt.config and
+        # rt._tools=None by hand, so it never exercised the reload path.
+        from caminus.ember.resident import delegate
+        from caminus.ember.resident.store import atomic_json
+        rt=Runtime(self.home)
+        try:
+            self.assertIn('delegate',[t['function']['name'] for t in rt.tools],'offered while the key is absent')
+            conf=json.loads((self.home/'config.json').read_text())
+            conf['delegate']=False
+            atomic_json(self.home/'config.json',conf);rt._follow_config()
+            self.assertNotIn('delegate',[t['function']['name'] for t in rt.tools],
+                             'the reload drops the spending tool without a restart')
+            self.assertFalse(delegate.switched_on(rt))
+            parent=rt.store.enqueue('p')
+            with self.assertRaises(ValueError) as caught:
+                delegate.prepare(rt,dict(task='t',done_check='d'),parent)
+            self.assertIn('delegate is off',str(caught.exception))
+            # and back on: the same edit, without a restart
+            del conf['delegate']
+            atomic_json(self.home/'config.json',conf);rt._follow_config()
+            self.assertIn('delegate',[t['function']['name'] for t in rt.tools],'removing the key is the default: on')
+            self.assertTrue(delegate.switched_on(rt))
+            # a role-model dict is a live change too, and it must not leave the tool hidden
+            conf['delegate']=dict(worker_model='a-cheap-one')
+            atomic_json(self.home/'config.json',conf);rt._follow_config()
+            self.assertIn('delegate',[t['function']['name'] for t in rt.tools])
+            self.assertEqual(delegate.role_models(rt),dict(worker_model='a-cheap-one'),
+                             'the next child reads the new role model')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_delegate_switch_on_is_not_a_role_model_dict(self):
         # `delegate: true` reached `True.get('worker_model')` and raised AttributeError, which _action does not
         # catch: tick() marked the *parent* goal error (#382 review, Opus 5.5 P1-2). It reads as a refusal now.
@@ -3709,6 +3778,46 @@ for line in sys.stdin:
             self.assertEqual(rt.store.delegate(live)['outcome'],'orphaned')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_store_error_in_a_sweep_close_leaves_the_row_and_keeps_the_daemon_up(self):
+        # #382 review P2: sweep() runs bare in Runtime.run, whose loop has no handler, and its row close
+        # (`rt.store.delegate_done`) was the one write in the function with no guard. A sqlite error there
+        # (`database is locked` past the busy timeout, `disk I/O error` on a full disk) left run(), ended the
+        # daemon, and - because the row was still `outcome=''` - the next start swept the same row into the same
+        # error: a crash loop, while the parent was refused every later `delegate`. The row must stay open (so a
+        # later pass retries), the other rows must still close, and the failure must be an event, not an exit.
+        import sqlite3
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            stuck=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(stuck,parent,'','','worker',.5)
+            rt.store.db.execute("UPDATE goals SET state='completed' WHERE id=?",(stuck,))
+            later=rt.store._enqueue('c2',kind='delegate')
+            rt.store.delegate_add(later,parent,'','','worker',.5)
+            rt.store.db.execute("UPDATE goals SET state='completed' WHERE id=?",(later,))
+            real=rt.store.delegate_done
+            def failing(child,*a,**k):
+                if child==stuck:
+                    raise sqlite3.OperationalError('database is locked')
+                return real(child,*a,**k)
+            rt.store.delegate_done=failing
+            delegate.sweep(rt)                 # used to raise out of the loop
+            self.assertEqual(rt.store.delegate(stuck)['outcome'],'',
+                             'a failed close must leave the row for a later pass, not fake an outcome')
+            self.assertEqual(rt.store.delegate(later)['outcome'],'completed',
+                             'one stuck row must not stop the rows after it from closing')
+            failed=[e for e in rt.store.events() if e['kind']=='sweep_failed']
+            self.assertEqual(len(failed),1,'the failed close is an event, not a silent exit')
+            self.assertEqual(failed[0]['data']['child'],stuck)
+            self.assertIn('database is locked',failed[0]['data']['error'])
+            # and a later pass that can write closes it: the repeat is a retry, not a crash loop
+            rt.store.delegate_done=real
+            delegate.sweep(rt)
+            self.assertEqual(rt.store.delegate(stuck)['outcome'],'completed')
+            # the box of a child whose close did NOT land stays: _sweep_box only runs on a landed write
+        finally:rt.mail.close();rt.store.close()
+
     def test_sweep_closes_a_child_left_open_by_a_crash_window_with_its_spend(self):
         # review P2s (this push): a process killed between the child's final state write and its report leaves a
         # row `outcome=''` whose goal already ended; sweep() closed only a missing goal or a still-runnable one,
@@ -3882,6 +3991,67 @@ for line in sys.stdin:
             with unittest.mock.patch.object(rt,'run',side_effect=fake_run):
                 report=delegate.run_child(rt,parent,dict(child=other,role='worker'))
             self.assertEqual(report['outcome'],'incomplete','a pause with no cap behind it is not a cap, and not the child failing')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_the_fall_back_close_reports_the_same_facts_as_the_crash_close(self):
+        # #382 review P3: the in-process fall-back close wrote `dict(child=..., outcome='failed', state=..., summary=...)`
+        # with no model, provider, spend or cap, and wrote `failed` even for a child whose goal had reached
+        # `completed` (only the report write was lost). The parent's own tool description says the report has the
+        # spend and the cap, so the same crash read as a free run through one close and in full through the other,
+        # and a child that finished its work was blamed for the store. Both closes now write _close_facts' shape.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            def child():
+                gid=rt.store._enqueue('c',kind='delegate')
+                rt.store.delegate_add(gid,parent,'cheap-model','some-provider','worker',.5)
+                rt.store.delegate_spend(gid,.25,.0)
+                return gid
+            def once_then_real(store):
+                real=store.delegate_done
+                calls=[]
+                def flaky(*a,**k):
+                    calls.append(1)
+                    if len(calls)==1:
+                        raise RuntimeError('the report write died')
+                    return real(*a,**k)
+                return unittest.mock.patch.object(store,'delegate_done',side_effect=flaky)
+            def finished(target=None,stop=None,**kw):
+                rt.store.update(target,state='completed',summary='the child finished')
+            done=child()
+            with unittest.mock.patch.object(rt,'run',side_effect=finished), once_then_real(rt.store):
+                with self.assertRaises(RuntimeError):
+                    delegate.run_child(rt,parent,dict(child=done,role='worker'))
+            row=rt.store.delegate(done)
+            report=json.loads(row['report'])
+            self.assertEqual(row['outcome'],'completed',
+                             'the child finished its work: the store losing the report is not the child failing')
+            self.assertEqual(report['spend_usd'],.25,'the report carries the spend the ledger holds')
+            self.assertEqual(report['allowance_usd'],0.0)
+            self.assertEqual(report['cap_usd'],.5,'and the cap the parent set')
+            self.assertEqual(report['model'],'cheap-model')
+            self.assertEqual(report['provider'],'some-provider')
+            self.assertEqual(report['role'],'worker')
+            self.assertEqual(report['state'],'completed')
+            self.assertEqual(rt.store.delegate(done)['spend_usd'],.25,'the columns the cap reads agree')
+            ev=[e for e in rt.store.events() if e['kind']=='delegate_done' and e['goal']==parent]
+            self.assertEqual(len(ev),1,'the parent hears once, with the spend in the event')
+            self.assertEqual(ev[0]['data']['spend_usd'],.25)
+            self.assertEqual(ev[0]['data']['outcome'],'completed')
+            # the other branch: the run died while the goal was still runnable, so the close pauses it and the
+            # child did not finish - but the spend still rides along
+            died=child()
+            with unittest.mock.patch.object(rt,'run',side_effect=RuntimeError('boom')), once_then_real(rt.store):
+                with self.assertRaises(RuntimeError):
+                    delegate.run_child(rt,parent,dict(child=died,role='worker'))
+            row=rt.store.delegate(died)
+            report=json.loads(row['report'])
+            self.assertEqual(row['outcome'],'failed')
+            self.assertEqual(report['state'],'paused','the goal is paused, so the report says paused')
+            self.assertEqual(report['spend_usd'],.25)
+            self.assertEqual(report['cap_usd'],.5)
+            self.assertEqual(report['model'],'cheap-model')
         finally:rt.mail.close();rt.store.close()
 
     def test_a_closing_write_that_fails_leaves_a_trace_and_keeps_the_run_error(self):

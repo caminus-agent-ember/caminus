@@ -531,10 +531,18 @@ def run_child(rt, parent, job):
                     rt.store.update(child, state='paused', error='its run ended without a report '
                                                                 '(a delegate child run by another goal)')
                 state = 'paused'
-            # the report's state is the goal's, so it says `paused` where the goal was just paused
-            rt.store.delegate_done(child, 'failed', dict(child=child, outcome='failed', state=state or 'error',
-                                                         summary='the run of this child ended without a report'))
-            rt.store.event('delegate_done', dict(child=child, outcome='failed'), parent)
+            # A child whose goal reached `completed` finished its work and only lost the report write: reporting
+            # that as the child failing blamed it for the store (#382 review, P3). Every other state is the run
+            # ending without a report.
+            outcome = 'completed' if state == 'completed' else 'failed'
+            summary = ('the child finished its work, but the write of its report failed' if outcome == 'completed'
+                       else 'the run of this child ended without a report')
+            # the same shape the sweep close writes (#382 review, P3): a report without its spend, allowance and
+            # cap read as a free run, and the parent's own tool description says the report carries them
+            report, spent, used = _close_facts(rt, row, outcome, state or 'error', summary)
+            rt.store.delegate_done(child, outcome, report, spend_usd=spent, allowance_usd=used)
+            rt.store.event('delegate_done',
+                           {k: v for k, v in report.items() if k not in ('summary', 'skipped')}, parent)
 
         # A failed close must never mask the error that ended the run, but it must not vanish either: a row left
         # `outcome=''` keeps its child slot, and the runtime's sweep() runs only at a start, so a long-lived
@@ -675,20 +683,24 @@ def _priced_but_unledgered(rt, child):
             float(plan) if isinstance(plan, (int, float)) and not isinstance(plan, bool) else 0.0)
 
 
-def _sweep_close(rt, r, outcome, state, summary):
-    """Close a child's row at sweep in the same shape run_child reports.
+def _sweep_failed(rt, child, exc):
+    """Record that a sweep could not close one row; never raises, since it runs in the runtime loop."""
+    try:
+        rt.store.event('sweep_failed', dict(child=child,
+                                            error='%s: %s' % (type(exc).__name__, str(exc)[:300])))
+    except Exception:
+        pass                          # (a closed store or a busy one must not end the loop either)
+
+
+def _close_facts(rt, r, outcome, state, summary):
+    """The report a close writes, and the two totals for its columns: (report, spent, used, summary).
 
     The close is the last thing written about this child, and a report without its spend reads as a free run
     (#382 review), so the row's model, provider, spend and cap always ride along. Spend and allowance are each the
     larger of the ledger and spend.json's total for the child (see _priced_but_unledgered), and the summary says
-    when the difference was real money rather than a rounding.
-
-    The parent is told, too: a normal close emits `delegate_done` to it (run_child), so a sweep that closed the
-    row in silence freed the parent's child slot with no report ever arriving, and a parent waiting on the child
-    could not tell a crash from a child that never ran (#382 review, P2). The event carries the same facts minus
-    the summary and the skipped list, exactly as run_child's does; the full report stays in the row. It is
-    wrapped: sweep runs bare in the runtime loop, and a parent row that is gone, or a store that will not write,
-    must not end the daemon (the same reason _sweep_box wraps)."""
+    when the difference was real money rather than a rounding. Every close uses this one shape (#382 review, P3):
+    the in-process fall-back close wrote a report with none of these fields, so the parent saw no spend and no cap
+    for the same crash the sweep close reports in full."""
     spent = round(r['spend_usd'] or 0.0, 6)
     used = round(r['allowance_usd'] or 0.0, 6)
     priced, priced_allowance = _priced_but_unledgered(rt, r['child'])
@@ -699,10 +711,33 @@ def _sweep_close(rt, r, outcome, state, summary):
     if priced_allowance > used:
         summary = f'{summary}; ${priced_allowance:.4f} of allowance was priced but not yet in its ledger'
         used = priced_allowance
-    rt.store.delegate_done(r['child'], outcome, dict(
-        child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome, state=state,
-        spend_usd=spent, allowance_usd=used,
-        cap_usd=r['cap_usd'] or 0.0, summary=summary), spend_usd=spent, allowance_usd=used)
+    return dict(child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome,
+                state=state, spend_usd=spent, allowance_usd=used, cap_usd=r['cap_usd'] or 0.0,
+                summary=summary), spent, used
+
+
+def _sweep_close(rt, r, outcome, state, summary):
+    """Close a child's row at sweep in the same shape run_child reports.
+
+    The report's fields are _close_facts' (spend and cap always ride along: see there).
+
+    The parent is told, too: a normal close emits `delegate_done` to it (run_child), so a sweep that closed the
+    row in silence freed the parent's child slot with no report ever arriving, and a parent waiting on the child
+    could not tell a crash from a child that never ran (#382 review, P2). The event carries the same facts minus
+    the summary and the skipped list, exactly as run_child's does; the full report stays in the row. It is
+    wrapped: sweep runs bare in the runtime loop, and a parent row that is gone, or a store that will not write,
+    must not end the daemon (the same reason _sweep_box wraps)."""
+    report, spent, used = _close_facts(rt, r, outcome, state, summary)
+    try:
+        rt.store.delegate_done(r['child'], outcome, report, spend_usd=spent, allowance_usd=used)
+    except Exception as e:
+        # The row write itself, not only its event (#382 review P2): a sqlite error here used to leave `run()`,
+        # whose loop has no handler, and end the daemon - and because the row was still `outcome=''`, the next
+        # start swept the same row into the same error, a crash loop. False tells the caller not to remove the
+        # box and to leave the row for the next pass: the daemon stays up, a later pass retries.
+        _sweep_failed(rt, r['child'], e)
+        return False
+
     # The row is a sqlite3.Row from sweep() and a dict from orphan(): plain indexing reads both, and a row without
     # `parent` (a narrower SELECT later) reads as "no parent" rather than ending the runtime loop.
     try:
@@ -716,6 +751,7 @@ def _sweep_close(rt, r, outcome, state, summary):
                 state=state, spend_usd=spent, allowance_usd=used, cap_usd=r['cap_usd'] or 0.0), parent)
         except Exception:
             pass                      # (a sweep close must not end the runtime loop: see the docstring)
+    return True                       # (the row write landed: the caller may drop the box)
 
 
 def orphan(rt, gid):
@@ -749,36 +785,49 @@ def sweep(rt):
     parent on every later start (#382 review).
 
     The box of every child closed here goes too: a child is not resumable, so `sandbox.sweep` keeping a paused
-    goal's box keeps only garbage (#382 review)."""
+    goal's box keeps only garbage (#382 review).
+
+    Every write about one row is inside its own try (#382 review P2): this runs bare in `Runtime.run`, whose loop
+    has no handler, so a sqlite error here (`database is locked` past the busy timeout, `disk I/O error` on a full
+    disk) ended the daemon - and since the row was still `outcome=''`, every restart swept the same row into the
+    same error and crash-looped, while the parent was refused every later `delegate`. A failed row is left exactly
+    as it was for a later pass; the other rows still close."""
     for r in rt.store.db.execute("SELECT child,parent,role,model,provider,cap_usd,spend_usd,allowance_usd,started "
                                  "FROM delegates WHERE outcome=''").fetchall():
-        # a direct read, not store.goal(): that raises on an unknown id, and this runs bare in the runtime loop,
-        # so one row whose goal is gone (a partial restore) would end the daemon on every pass and leave the row
-        # open for good (#382 review). A row without its goal is closed as orphaned - it can never report.
-        row = rt.store.db.execute('SELECT state, error FROM goals WHERE id=?', (r['child'],)).fetchone()
-        if row is None:
-            _sweep_close(rt, r, 'orphaned', 'error', 'this child\'s goal row is gone')
+        try:
+            _sweep_row(rt, r)
+        except Exception as e:
+            _sweep_failed(rt, r['child'], e)
+
+
+def _sweep_row(rt, r):
+    """Close one row of sweep()'s list; may raise, and sweep() then leaves that row for the next pass."""
+    # a direct read, not store.goal(): that raises on an unknown id, and this runs bare in the runtime loop,
+    # so one row whose goal is gone (a partial restore) would end the daemon on every pass and leave the row
+    # open for good (#382 review). A row without its goal is closed as orphaned - it can never report.
+    row = rt.store.db.execute('SELECT state, error FROM goals WHERE id=?', (r['child'],)).fetchone()
+    if row is None:
+        if _sweep_close(rt, r, 'orphaned', 'error', 'this child\'s goal row is gone'):
             _sweep_box(rt, r['child'])
-            continue
-        if row['state'] in ('queued', 'working', 'waiting_model'):
-            with rt.store.transaction():
-                rt.store.update(r['child'], state='paused', error='its runtime ended mid-delegation')
-            _sweep_close(rt, r, 'orphaned', 'paused', 'its runtime ended mid-delegation')
+        return
+    if row['state'] in ('queued', 'working', 'waiting_model'):
+        with rt.store.transaction():
+            rt.store.update(r['child'], state='paused', error='its runtime ended mid-delegation')
+        if _sweep_close(rt, r, 'orphaned', 'paused', 'its runtime ended mid-delegation'):
             _sweep_box(rt, r['child'])
-            continue
-        # The goal already ended (completed / cancelled / paused / error): the crash window run_child's fall-back
-        # close cannot reach, because that process is gone. The goal's own state names the outcome, and a pause
-        # is `capped` only when one of the child's own three caps wrote its event - the same fact `run_child`
-        # reads, so a watchdog or manual pause is not reported as the child failing or as a spent limit (#382
-        # review).
-        state = row['state']
-        if state == 'paused':
-            outcome = 'capped' if _capped(rt, r['child']) else 'incomplete'
-            summary = 'this child\'s goal was paused and never reported' + \
-                      (': ' + row['error'] if row['error'] else '')
-        else:
-            outcome = dict(completed='completed', cancelled='incomplete').get(state, 'failed')
-            summary = 'this child\'s goal ended without a report'
-        _sweep_close(rt, r, outcome, state, summary)
-        if outcome != 'completed':
-            _sweep_box(rt, r['child'])
+        return
+    # The goal already ended (completed / cancelled / paused / error): the crash window run_child's fall-back
+    # close cannot reach, because that process is gone. The goal's own state names the outcome, and a pause
+    # is `capped` only when one of the child's own three caps wrote its event - the same fact `run_child`
+    # reads, so a watchdog or manual pause is not reported as the child failing or as a spent limit (#382
+    # review).
+    state = row['state']
+    if state == 'paused':
+        outcome = 'capped' if _capped(rt, r['child']) else 'incomplete'
+        summary = 'this child\'s goal was paused and never reported' + \
+                  (': ' + row['error'] if row['error'] else '')
+    else:
+        outcome = dict(completed='completed', cancelled='incomplete').get(state, 'failed')
+        summary = 'this child\'s goal ended without a report'
+    if _sweep_close(rt, r, outcome, state, summary) and outcome != 'completed':
+        _sweep_box(rt, r['child'])

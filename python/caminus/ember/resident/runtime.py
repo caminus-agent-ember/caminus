@@ -799,7 +799,7 @@ TOOLS = [
          dict(command={'type':'string'}, folder={'type':'string'}, hosts={'type':'array','items':{'type':'string'}},
               timeout={'type':'integer'}, session={'type':'string'}, stdin={'type':'string'},
               signal={'type':'string','enum':['INT','TERM','KILL','HUP']}, yield_ms={'type':'integer'}, max_output={'type':'integer'})),
-    tool('delegate', 'Run a bounded, read-only child goal through this harness\'s own goal loop and get its short report back. Give the task and what done looks like for the child (it becomes the child\'s define_done); the child cannot write, edit, ask your human, message a peer, or delegate further, and it has no terminal or gate on this machine - its commands run only in the sandbox (its folder is a read-only mount at /work). Use it for research or a check you would otherwise do yourself, to run it on a cheaper or different-family brain (model/provider, from `models`), and with cap_usd to bound what it may spend (default delegate_usd, 0.50; a call may lower it, never raise it). The dollar cap is checked between turns, so one turn can overshoot it before the child pauses: size cap_usd as a ceiling on the ordinary run, not as an exact limit on the last turn. The report has the outcome (completed / capped / failed / incomplete), summary, what it verified and skipped, the model, steps, spend and allowance. One call runs one child and returns when its report is ready; a parent may have no more than delegate_max_children (4 by default) children still running (start() refuses past it).',
+    tool('delegate', 'Run a bounded, read-only child goal through this harness\'s own goal loop and get its short report back. Give the task and what done looks like for the child (it becomes the child\'s define_done); the child cannot write, edit, ask your human, message a peer, or delegate further, and it has no terminal or gate on this machine - its commands run only in the sandbox (its folder is a read-only mount at /work). Use it for research or a check you would otherwise do yourself, to run it on a cheaper or different-family brain (model/provider, from `models`), and with cap_usd to bound what it may spend (default delegate_usd, 0.50; a call may lower it, never raise it). The dollar cap is checked between turns, so one turn can overshoot it before the child pauses: size cap_usd as a ceiling on the ordinary run, not as an exact limit on the last turn. The report has the outcome (completed / capped / failed / incomplete), summary, what it verified and skipped, the model, steps, spend and allowance. One call runs one child and returns when its report is ready; a parent may have no more than delegate_max_children (4 by default) children still running (start() refuses past it), and all children of one parent together are capped at delegate_total_usd ($2.00 by default), which lowers a new child cap to what is left (#382 review, P3).',
          dict(task={'type':'string'}, done_check={'type':'string'}, role={'type':'string','enum':list(delegate.ROLES)},
               model={'type':'string'}, provider={'type':'string'}, cap_usd={'type':'number'},
               max_steps={'type':'integer'}, max_seconds={'type':'integer'}), ('task','done_check')),
@@ -2786,11 +2786,19 @@ class Runtime:
         for k in self.MODEL_KEYS:
             if k not in fresh:
                 self.config.pop(k, None)
-        for k in ('question_timeout', 'question_away_max', 'judge_model', 'sim'):
+        for k in ('question_timeout', 'question_away_max', 'judge_model', 'sim', 'delegate'):
             if k in fresh:
-                if k == 'sim' and bool(fresh[k]) != bool(self.config.get('sim', True)):
-                    self._tools = None        # an off session is not offered the sim tool, and an on one is
+                if k in ('sim', 'delegate') and (bool(fresh[k]) != bool(self.config.get(k, True))
+                                                 or type(fresh[k]) is not type(self.config.get(k, True))):
+                    # a session switched off is not offered its tool, and an on one is; `delegate` also gates the
+                    # tool list, and its role-model dict is read by _brain at the next child (#382 review, P3:
+                    # only `sim` was reloaded, so `delegate: false` left the spending tool on a running daemon
+                    # until a restart - the off switch did not switch off)
+                    self._tools = None
                 self.config[k] = fresh[k]
+            elif k in ('sim', 'delegate') and k in self.config:
+                self.config.pop(k, None)      # removed from the file: back to the default (on)
+                self._tools = None
         for k in ('eyes', 'providers'):           # (`agent eyes` / `agent provider` take effect at the next image read)
             if k in fresh:
                 self.config[k] = fresh[k]
