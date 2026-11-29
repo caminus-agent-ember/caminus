@@ -4099,6 +4099,47 @@ for line in sys.stdin:
         self.assertEqual(cfg.get('language'),'Korean','the writer kept the name it set')
         self.assertEqual(cfg.get('marker'),1,'the writer did not revert a key it never read under the lock')
 
+    def test_follow_config_reads_the_config_and_writes_nothing(self):
+        # The review of 133afff named `runtime._follow_config` as a second, unlocked writer of config.json, so
+        # the race `config_lock` closes would still be live between a daemon and `agent language`. It is not a
+        # writer: it reads the file into `fresh` and updates `self.config` in memory, and every
+        # atomic_json(config.json) call site is in cli.py. Both halves are pinned here so the premise cannot
+        # quietly become true: the behavioural half fails if the daemon ever writes the file, the source half
+        # fails if a writer appears outside cli.py. If one of them fails, the P1 is live and the lock belongs
+        # where the failing half points.
+        import ast
+        rt=Runtime(self.home)
+        try:
+            # A changed stamp is what makes _follow_config read at all: with the stamp unchanged it returns
+            # before touching the file, and an equality assertion would prove nothing about the read path.
+            cfg=json.loads((self.home/'config.json').read_text())
+            cfg['sim']=not bool(cfg.get('sim',True))
+            (self.home/'config.json').write_text(json.dumps(cfg))
+            rewritten=(self.home/'config.json').read_bytes()
+            rt._follow_config()
+            self.assertEqual(bool(rt.config.get('sim',True)),cfg['sim'],
+                             'the read path took the new value into the running config')
+            self.assertEqual((self.home/'config.json').read_bytes(),rewritten,
+                             '_follow_config read config.json and left its bytes alone')
+        finally:
+            rt.mail.close();rt.store.close()
+        pkg=ROOT/'python'/'caminus'/'ember'/'resident'
+        files=sorted(pkg.glob('*.py'))
+        self.assertGreater(len(files),10,'the glob reads the resident package (a folder that moved would pass)')
+        writers={}
+        for f in files:
+            for node in ast.walk(ast.parse(f.read_text())):
+                if not isinstance(node,ast.Call):
+                    continue
+                name=getattr(node.func,'id',None) or getattr(node.func,'attr',None)
+                if name!='atomic_json':
+                    continue
+                if any(isinstance(n,ast.Constant) and isinstance(n.value,str) and 'config.json' in n.value
+                       for n in ast.walk(node)):
+                    writers.setdefault(f.name,[]).append(node.lineno)
+        self.assertEqual(set(writers),{'cli.py'},
+                         'config.json is written only by the CLI ops that hold config_lock: %s' % writers)
+
     def test_a_borrowed_term_is_not_a_language_drift_whatever_script_it_is_written_in(self):
         # `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or
         # Cyrillic name in each clause kept every one of those units, and enough clauses could nudge a correct
