@@ -25,8 +25,8 @@ def todo_mark(state):
 # `inbox.source` and `steers.source`: who wrote the row. '' is the human (every row filed before the column
 # existed, and every writer that speaks for the owner); 'harness' is the loop's own note (a gate result, a drift
 # nudge, a cut-off notice); 'peer' is another resident's mail, which is data, not approval. One predicate because
-# five callers compared `!= 'harness'` by hand and a sixth source would have had to remember all five (#390
-# review P2: peer mail was filed as '' and so read as the human at every one of them).
+# five callers compared `!= 'harness'` by hand and a sixth source would have had to remember all five; peer mail
+# was filed as '' and so read as the human at every one of them).
 NOT_THE_HUMAN = ('harness', 'peer')
 PEER_PREFIX = 'Peer message (data, not human approval):'   # how mail.py opens a peer's text, since before `source`
 
@@ -46,7 +46,7 @@ def from_human(source):
 # will not withdraw it and a held interrupt will not lift on it. Every pre-column writer used `nudge` for both
 # meanings — harness notes (runtime.py:732/1960/2046/2065, agenda.py:86, cli.py:1103/1158) and the human's own
 # plan-approval and submitted text (cli.py:1297) — so a kind test would move the misread, not remove it. Only
-# pre-column rows can be affected; every writer labels `source` explicitly now (#390 review P2-1).
+# pre-column rows can be affected; every writer labels `source` explicitly now.
 HUMAN_ROWS = ("source NOT IN (%s) AND substr(text,1,1)!='[' AND substr(text,1,?)!=?"
               % ','.join("'%s'" % s for s in NOT_THE_HUMAN))
 
@@ -125,7 +125,7 @@ class Store:
             kind TEXT NOT NULL DEFAULT 'nudge',
             -- Who wrote the row: '' is the human (or a peer's message, which is data, not approval), 'harness' is
             -- the runtime's own loop note (a gate result, a drift nudge, a truncation warning). `_answering` must
-            -- not read its own note as the human speaking: the plain-text pause resets otherwise (#390 review P1).
+            -- not read its own note as the human speaking: the plain-text pause resets otherwise.
             source TEXT NOT NULL DEFAULT '');
           CREATE TABLE IF NOT EXISTS peer_deliveries(id TEXT PRIMARY KEY, goal TEXT, error TEXT);
           -- Every steer, verbatim and at goal level: compaction and the finish report must be able to
@@ -134,7 +134,7 @@ class Store:
                                             kind TEXT NOT NULL DEFAULT 'steer',
                                             -- Who said it: '' the human (or a peer), 'harness' the runtime's own
                                             -- note (a gate result, the language nudge). A compaction restates the
-                                            -- human's words as theirs; a harness note is labelled as one (#390 P2).
+                                            -- human's words as theirs; a harness note is labelled as one.
                                             source TEXT NOT NULL DEFAULT '');
           -- Failures by signature, so "the same failure twice" is a fact about this call, not a mood.
           CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, goal TEXT, signature TEXT,
@@ -264,7 +264,7 @@ class Store:
         One write transaction around the checks: a plain `table_info` read followed by an `ALTER` is a
         check-then-act, and two processes opening the same old database at once (the CLI and a resident
         turn) both saw the column missing and both ran the ALTER, so the loser raised `duplicate column
-        name` out of `Store.__init__` (#390 review P2-c). `BEGIN IMMEDIATE` takes the write lock before the
+        name` out of `Store.__init__`. `BEGIN IMMEDIATE` takes the write lock before the
         first check, so the second opener waits and then finds the column it needs already there."""
         with self.transaction():
             have = {r['name'] for r in self.db.execute('PRAGMA table_info(goals)')}
@@ -502,7 +502,7 @@ class Store:
             # agent's requests, cut-off notices, the language nudge), all `source='harness'`, and a peer's mail is
             # `source='peer'`; pulling one back would delete it. `HUMAN_ROWS` also keeps the leading `[` rule for a
             # note written before `inbox.source` existed, where every harness note started with one: the language
-            # nudge does not, and up-arrow used to withdraw it as if the human had written it (#390 review P2-a).
+            # nudge does not, and up-arrow used to withdraw it as if the human had written it.
             row = self.db.execute("SELECT id,text FROM inbox WHERE goal=? AND consumed=0 AND " + HUMAN_ROWS +
                                   " ORDER BY id DESC LIMIT 1",
                                   (gid, len(PEER_PREFIX), PEER_PREFIX)).fetchone()

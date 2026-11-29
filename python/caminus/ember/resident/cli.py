@@ -30,7 +30,7 @@ LIVE_POLL_S = 1.0     # the longest a status call waits on a Caminus server's /c
 
 
 def _read_config(home, missing_ok):
-    """`config.json` as a dict, refused the same way by every op that reads it (#390 review P2).
+    """`config.json` as a dict, refused the same way by every op that reads it.
 
     `missing_ok` is for the read-only ops that work before `init`: `agent prompt` prints the defaults for a home
     that has no config yet, so its absence is not an error there. An op that writes (`agent language`) passes
@@ -724,14 +724,14 @@ def main(argv=None,stdin=None):
         if a.op=='prompt':
             # The same read `agent language` makes, so the two ops cannot disagree about the language for the
             # same home: a corrupt config is refused by both (before, this op fell back to the defaults and
-            # printed English while `language` reported the error — #390 review P2). A home with no config yet
+            # printed English while `language` reported the error —). A home with no config yet
             # still prints the defaults, which is what `prompt` is for before `init`.
             # `from_home` is `language.owner` for a caller with no runtime; the two must name one language for one
             # home (both read config `language`, then the same `_GOALS` window through `derive`), and
-            # `test_the_prompt_op_and_a_live_session_name_the_same_language` reads one home through both (#390 review P2).
+            # `test_the_prompt_op_and_a_live_session_name_the_same_language` reads one home through both.
             from . import language
             # One read of config.json for both: `sim` and the language must come from the same snapshot, and a
-            # second read inside `from_home` could see a different file (rev-muse P2 on `dfe53fb`).
+            # second read inside `from_home` could see a different file.
             cfg=_read_config(home,missing_ok=True)
             sim_on=bool(cfg.get('sim',True))
             who=language.from_home(home,cfg)
@@ -835,23 +835,23 @@ def main(argv=None,stdin=None):
             # The owner's language (issue #354): the prompt names it, and the per-turn check holds a reply to it.
             # Reads go through language.from_home (config, then the store mode=ro), so this op creates nothing,
             # like `agent prompt`: before, it opened the Store first and an initialized home whose store had been
-            # moved was handed an empty agent.sqlite3 back as a side effect of reading a setting (review P2).
+            # moved was handed an empty agent.sqlite3 back as a side effect of reading a setting.
             from . import language
             # This op writes `language`, so a config it cannot read is an error rather than a fallback that
             # would overwrite whatever the file held; `_read_config` gives `agent prompt` the same refusal for
-            # the same corruption, so the two ops agree about one home (#390 review P2).
+            # the same corruption, so the two ops agree about one home.
             cfg=_read_config(home,missing_ok=False)
             if a.to is not None and a.auto:
                 # Asked first: `--to '' --auto` is a contradiction about what the command is for, and answering it
-                # with the blank-name error named the less likely mistake (review P2). Whatever the name is, both
+                # with the blank-name error named the less likely mistake. Whatever the name is, both
                 # flags together is the thing to say.
                 raise ValueError('use --to NAME or --auto, not both')
             if a.to is not None:
                 if not a.to.strip():
                     # `--to ''` is falsy, so it used to skip both writes and print a derived answer while an old
-                    # `language` key stayed in config.json, disagreeing with the display (review P2): say so.
+                    # `language` key stayed in config.json, disagreeing with the display: say so.
                     # One block for both the refusal and the write: as two back-to-back `if a.to is not None:`
-                    # blocks, a later edit to the first would read as guarding both (#390 review P2).
+                    # blocks, a later edit to the first would read as guarding both.
                     raise ValueError('--to needs a language name; use --auto to drop the setting')
                 cfg['language']=a.to.strip()
                 atomic_json(home/'config.json',cfg)
@@ -859,15 +859,14 @@ def main(argv=None,stdin=None):
                 cfg.pop('language',None)
                 atomic_json(home/'config.json',cfg)
             # The config this op already read and wrote, not a second read of the file: another writer between
-            # the write and a re-read would otherwise be reported as the name this op just set (#390 review P2).
+            # the write and a re-read would otherwise be reported as the name this op just set.
             # On a read-only call (`language`, no flags) `cfg` is the same read, so one path serves both.
             who=language.from_home(home,cfg)
             # A name the table does not know is read as the script its own letters are written in (`--to पाली`),
             # so the check is off in two cases, not one: the name has no letter in any script the census knows
             # (`--to ᚠᚢᚦ`), or its letters are split between known scripts with no one in the majority
             # (`--to ab 中文`), which has letters here but no single script to census. Say which of the two
-            # happened rather than print `scripts: []` and let the owner believe a drifting reply would be held
-            # (#390 review P2, r24; the second case found by my own adversarial pass on `fa45f81`).
+            # happened rather than print `scripts: []` and let the owner believe a drifting reply would be held.
             out=dict(language=who['name'],scripts=list(who['scripts']),source=who['source'],check=bool(who['scripts']))
             if not who['scripts']:
                 per, _total = language.letters(who['name'])
@@ -1197,7 +1196,9 @@ def main(argv=None,stdin=None):
                     store.update(gid,state='working',error='')
                     text=planning.rejection_text(a.note)
                     verdict='revise'
-                store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,text,'nudge'))
+                # The owner decided the plan: `''` is the human's `source` (store.NOT_THE_HUMAN names the others).
+                store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                 (gid,text,'nudge',''))
                 store.event('plan_' + ('approved' if a.action=='approve' else 'rejected'),
                             dict(note=(a.note or '').strip()),gid)
             emit(dict(goal=gid,plan=verdict,state=store.goal(gid)['state']),a.json)
@@ -1392,8 +1393,9 @@ def main(argv=None,stdin=None):
                     if state=='completed':
                         store.update(a.goal_id,state='working',summary='',error='',deadline=None,step_limit=None)
                         store.event('goal_continued',{},a.goal_id)
-                    store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',
-                                     (a.goal_id,text,'steer' if a.steer else 'nudge'))
+                    # The owner's own text: `''` is the human's `source` (store.NOT_THE_HUMAN names the others).
+                    store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                     (a.goal_id,text,'steer' if a.steer else 'nudge',''))
                     store.event('user_message',dict(text=text,kind='steer' if a.steer else 'nudge'),a.goal_id)
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.

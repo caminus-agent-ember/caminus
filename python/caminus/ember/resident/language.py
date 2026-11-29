@@ -20,7 +20,7 @@ enough for every turn:
 
 What a unit is: one letter in a script that does not space its words (Han, Kana) and one run of letters
 otherwise, so a comma, a digit or a hyphen ends a run: `don't` and `ember-next` are two units each, and
-"OK, let me check and rerun" is six. The floors below are in units, not words (review P2).
+"OK, let me check and rerun" is six. The floors below are in units, not words.
 Counting Han characters is what catches a reply like the one above, where raw letters are mostly Latin
 identifiers ("PR", "base", "ember-next"); counting words keeps an English reply that quotes a few CJK
 characters far under the threshold. Fenced code and inline `code` spans are not prose and are left out, so a
@@ -101,7 +101,7 @@ _LANG_OF = {'Cyrillic': 'Russian', 'Greek': 'Greek', 'Arabic': 'Arabic', 'Hebrew
 
 # An ISO 639 code or a regional tag names the language as well as its English word does, and a tag is what a
 # person copies from a browser: `--to zh-CN` censused Latin (the name's own spelling) and then held a correct
-# Chinese reply as a drift (#390 review P2-1). Only codes whose language the table knows are here; an unknown
+# Chinese reply as a drift. Only codes whose language the table knows are here; an unknown
 # code still falls back to the name's own letters, like any other name.
 _CODES = {'zh': 'chinese', 'zh-cn': 'chinese', 'zh-hans': 'chinese', 'zh-sg': 'chinese',
           'zh-tw': 'chinese', 'zh-hant': 'chinese', 'zh-hk': 'chinese',
@@ -122,7 +122,7 @@ _FENCE = re.compile(r'```.*?(?:```|\Z)', re.S)      # an unterminated fence runs
 _TICK = re.compile(r'`[^`\n]*`')
 # a quotation is a citation, not the reply's language: a quoted foreign sentence must not make an English reply a
 # drift. Straight quotes need guards so an apostrophe (`don't`, `it's`) is not read as an opening quote: the opening
-# one follows a non-letter and the closing one precedes a non-letter (#354 review P2).
+# one follows a non-letter and the closing one precedes a non-letter.
 _QUOTED = re.compile(r'「[^」\n]*」|『[^』\n]*』|“[^”\n]*”|‘[^’\n]*’|«[^»\n]*»|"[^"\n]*"'
                      r"|(?<![\w'])'[^'\n]*'(?![\w'])")
 
@@ -133,19 +133,19 @@ def _strip_quoted(text, own=None):
     A quote carries no signal that its author meant a citation — a markdown attribute, a shell snippet and a label
     all use one — so the pair alone is not enough. A narration that labels flags (`set the flag "开" and the label
     "关"`) held a reply's only foreign-script units inside two same-line pairs, and dropping them censused the reply
-    as pure English: a drift that never fired (#390 review P2, r23). The floor is on the span's units, so a one-word
+    as pure English: a drift that never fired. The floor is on the span's units, so a one-word
     label stays in the census and a sentence in quotes is still a citation. It applies to every quote form: `“开”`
     is the same label as `"开"`, and keeping only the straight form's floor censused a curly-quoted label away.
 
     The pair is bounded to one line in every form, for the reason the straight form already was: the typographic
     forms used to cross lines, so a quotation opened in one paragraph and closed in another swallowed the prose
-    between them (73 characters in, 6 out, measured) and a reply could never drift there (#390 review P2-2). A
+    between them (73 characters in, 6 out, measured) and a reply could never drift there. A
     quotation that spans lines now stays in the census, the same documented cost as the straight form.
 
     `own` is the owner's scripts, when the caller knows them (`drift_detail` does; `units()` does not): a span
     whose dominant script is the owner's own is the owner's words in quotes, and stripping it deletes the
     owner's units from the census. An English owner's reply that is one long English quotation plus one Chinese
-    sentence censused as Han 1.0 and `own 0` — a drift the owner never wrote (#390 review P2, r25). The
+    sentence censused as Han 1.0 and `own 0` — a drift the owner never wrote. The
     review's rule was "strip a span only when its dominant script differs from the surrounding prose", which
     does not fix its own example: there the surrounding prose IS the Chinese sentence, so the English span still
     differs from it and is still stripped. The owner's scripts are the reference that does not move with what
@@ -166,16 +166,16 @@ def prose(text, own=None):
     """The text without code and quotations: a code block or a cited sentence is not a reply's language.
 
     An unterminated fence (a reply cut off mid-block, or a ` ```markdown ` that never closes) truncates the rest:
-    leaving its body in the census let a code block's CJK literals outweigh the narration around it (#354 review P2).
+    leaving its body in the census let a code block's CJK literals outweigh the narration around it.
 
     A straight-quote pair is bounded to one line, for the opposite reason: a single unpaired `"` (a markdown
     attribute such as `href="x`, a mis-escaped snippet) used to pair with the next quote or with nothing and drop
-    everything after it, so a genuine drift later in the reply was never detected (#390 review P2). The cost is
+    everything after it, so a genuine drift later in the reply was never detected. The cost is
     that a quotation spanning lines stays in the census; a term-sized one cannot move the majority on its own.
 
     And a *short* quoted span is not a citation at all: a label (`set the flag "开"`) is the reply's own
-    word, and stripping it censused an otherwise-foreign reply as English and missed the drift (#390 review P2,
-    r23). `_strip_quoted` applies the floor to every quote form, typographic ones included (#390 review P2-2).
+    word, and stripping it censused an otherwise-foreign reply as English and missed the drift.
+    `_strip_quoted` applies the floor to every quote form, typographic ones included.
     """
     return _TICK.sub(' ', _strip_quoted(_FENCE.sub(' ', text or ''), own))
 
@@ -199,7 +199,7 @@ def units(text, own=None):
 def _census(text):
     """Units per script of text that is already prose: `units` is the one wrapper that strips code and quotations.
 
-    Counting the text it is given (not `prose(text)` again) keeps one pass per reply (rev-muse P2 on `58d39b8`):
+    Counting the text it is given (not `prose(text)` again) keeps one pass per reply:
     `units()` used to hand `prose(text)` to a counter that applied `prose()` a second time, and the quote floor
     reached the same counter, so the reply the checker recorded and the span the floor measured were counted by
     two passes whose agreement nothing pinned. The floor still prose's its own span (`_strip_quoted`), because a
@@ -226,7 +226,7 @@ def _hiragana(ch):
 
     `_RANGES` pools hiragana and katakana as one `Kana` script, and that pool cannot tell a Japanese goal from a
     Chinese one carrying an unquoted Japanese term: `修复 docs 里的テスト` is 4 Han and 3 katakana, and
-    `国際化対応を実装` is 7 Han and 1 kana (review P2). The split inside the pool is the signal. Japanese grammar —
+    `国際化対応を実装` is 7 Han and 1 kana. The split inside the pool is the signal. Japanese grammar —
     particles (`を`, `の`, `は`), okurigana (`しました`), the copula — is hiragana, so Japanese prose always carries
     some; a term borrowed into Chinese prose is written in katakana (`テスト`, `コンピュータ`), the script Japanese
     uses for loanwords, and hiragana inside a Chinese sentence is not a thing.
@@ -253,14 +253,14 @@ def drift(text, scripts):
     whole-reply floor WHOLE_MIN_UNITS applies and two of them do not buy the larger one; two or more are
     content, so a word or a path in another script is not a language ("ok", `文件 missing`) and MIN_UNITS holds
     it. A reply with none of the owner's units at all is another language from WHOLE_MIN_UNITS on
-    ("好的。完成了。" is 5, and a bare two-character path like `文件` is a fragment, not a reply: review P2).
+    ("好的。完成了。" is 5, and a bare two-character path like `文件` is a fragment, not a reply).
     One floor for both shapes let an English owner's short Chinese confirmations pass unheld forever, however
-    many arrived (review P2); keying the mixed floor on the total let a reply like "文件在 ok" (three Han units
-    and one borrowed `ok`) pass both (review P2).
+    many arrived; keying the mixed floor on the total let a reply like "文件在 ok" (three Han units
+    and one borrowed `ok`) pass both.
 
     A citation is not the reply's language, and `prose()` strips it in every quoted or code form, so the same
     foreign sentence in quotes is not censused. Bare, it is: a two-word English preamble followed by an unquoted
-    Han phrase ("Good point — 谢谢你不错不错不错.") is 82 % Han by units and fires (review P2, r21). No floor can
+    Han phrase ("Good point — 谢谢你不错不错不错.") is 82 % Han by units and fires. No floor can
     separate that from a real switch, since by units it is one, and the replies the floors were tuned on (ten or
     more English units around a few CJK terms) stay far under it; the phrase has to be quoted to read as cited.
     """
@@ -273,7 +273,7 @@ def drift_detail(text, scripts):
 
     `drift` returns one script and a share, and the share is the SUM of the non-owner scripts while the name
     is only the largest of them, so a reply split near evenly between two foreign scripts is described by a
-    name that holds half its share (review P2, r22). The caller that records the event has to show the split;
+    name that holds half its share. The caller that records the event has to show the split;
     the caller that only needs a yes/no keeps the pair `drift` returns.
     """
     if not scripts:
@@ -306,12 +306,12 @@ def _without_borrowed(text, own):
     `pytest tests/x.py` — and those are terms, not the reply switching language. Dropping every Latin run of
     every clause that has one own-script unit went too far: a Han owner whose reply is mostly English with one
     Han term per clause ("We pushed 分支 the branch. The pull 请求 request is open.") had all its Latin dropped
-    and measured as a Han reply, so the drift was never caught (review P2, r15). The clause decides now: the
+    and measured as a Han reply, so the drift was never caught. The clause decides now: the
     scripts the owner does not write are the clause's language only when, together, they out-measure the owner's
     own units in that clause; otherwise they are terms inside it.
 
     It was Latin only at first, so a Han reply that quoted Greek or Cyrillic names kept every one of those units
-    and could be nudged on a correct reply (review P2, r20). The rule is about the clause, not about which script
+    and could be nudged on a correct reply. The rule is about the clause, not about which script
     the borrowed term happens to be written in, so it now drops every non-owner script the clause's own script
     out-measures. The cost is the same one the Latin rule already accepted, in the other direction: a reply that
     really did switch to another script while planting one owner-script term per clause reads as the owner's.
@@ -332,8 +332,9 @@ def _known(name):
 
     People name a language the way the place they copied it from spells it: `Simplified Chinese`, `Chinese
     (Simplified)`, `zh-CN`, `ja`. An exact lookup missed every one of those and read the name's own Latin
-    letters instead, so a Chinese session's correct replies were censused as Latin drifts and nudged (#390
-    review P2-1). A word inside the name is enough, because a language name is the word that carries the
+    letters instead, so a Chinese session's correct replies were censused as Latin drifts and nudged (a name
+    like `Chinese (Simplified)` is not an exact match). A word inside the name is enough, because a language
+    name is the word that carries the
     meaning (`Simplified`, `Traditional`, `(Brazil)` do not name a script).
     """
     key = ' '.join(str(name or '').strip().lower().split())
@@ -356,7 +357,7 @@ def named(name, source):
     The table knows the languages people usually name, under the spelling, the ISO code and the words of the
     name (`_known`). For a name it does not know, a configured one (`--to पाली`) is read as the script it is
     written in, when its own letters are in one: leaving the drift check off for such a name let a session run
-    for days unheld with one log line as the only sign of it (#390 review P2). A name written in Latin letters
+    for days unheld with one log line as the only sign of it. A name written in Latin letters
     (`Esperanto`, `Pali`) therefore censuses Latin, which still holds a reply that leaves Latin script
     altogether; the cost is the other direction, a Pali session in Devanagari that is nudged for it, which is
     why the CLI says where the scripts came from.
@@ -407,7 +408,7 @@ def _written(text):
     """`letters` over the owner's prose, with a Latin path, module or branch name left out of the census.
 
     Every Latin letter counted, so a Chinese goal that names `tests/ember/test_resident.py` and `ember-next`
-    put 33 Latin units against 15 Han and derived nothing (#390 review P1). A whitespace token that carries a
+    put 33 Latin units against 15 Han and derived nothing. A whitespace token that carries a
     digit or one of the separators a path, a flag or a branch name uses is not the owner's prose, and its Latin
     letters are not their words. Only Latin is discounted: a spaceless script inside such a token is still the
     owner's, so `修复` next to a path counts. The cost is a hyphenated English word (`well-known`) counted with
@@ -438,14 +439,15 @@ def _identifier(token):
 def _pooled(per, total, hiragana=0):
     """(script, share) the census names, Han and Kana pooled, or None below MIN_UNITS.
 
-    One function so `_decisive` and the Latin stop in `derive` read the same comparison: the review's P1 was
-    two callers comparing scripts at different scales, and a second copy here would let them drift apart again.
+    One function so `_decisive` and the Latin stop in `derive` read the same comparison: two callers comparing
+    scripts at different scales disagreed, and a second copy here would let them drift apart again.
 
     A Han+Kana pool is Kana when it holds any hiragana, and Han otherwise unless katakana is the majority. The
     first fix named Kana only at `KANA_SHARE` (.15) of the pool, and a kanji-heavy goal missed it:
     `国際化対応を実装` is 7 Han and 1 Kana (.125), so it derived `Chinese` and every correct Japanese reply of
-    that session was a `Kana` drift against `('Han',)` (my own review) — so "any kana at all" replaced the share,
-    which then named a Chinese goal Japanese for one unquoted Japanese term (review P2).
+    that session was a `Kana` drift against `('Han',)` (a correct reply read as drift) — so "any kana at all"
+    replaced the share,
+    which then named a Chinese goal Japanese for one unquoted Japanese term.
 
     Neither a share nor bare presence can separate the two; the split *inside* the pool can, and `_hiragana`
     says why: Japanese grammar is hiragana, so Japanese prose always carries some, while a term borrowed into
@@ -474,7 +476,7 @@ def _decisive(per, total, hiragana=0):
     Han and Kana are pooled for the share test, as the module docstring and the docs row say they are. A plain
     Japanese goal is Han-majority with kana mixed in (`認証処理の不具合を修正して、変更内容を報告してください。`
     is 15 Han and 11 Kana), so testing the largest single script alone found 0.58 and named nothing, and every
-    correct Japanese reply of that session was recorded as a drift (#390 review P1). Which of the two the pool
+    correct Japanese reply of that session was recorded as a drift. Which of the two the pool
     names is `_pooled`'s question, and `hiragana` is the evidence it reads it by.
     """
     who = _pooled(per, total, hiragana)
@@ -496,11 +498,11 @@ def derive(prompts):
     corpus, not of the running process, so `owner` (a turn), `from_home` (the CLI) and a restart all land on
     the same answer for the same goals. Reading the whole window and deciding once let a second goal flip a
     first one that had already named the session, and a pin kept on the runtime hid that from every other
-    reader (review P2).
+    reader.
 
     A prefix that is decisively Latin pins the session too, as the default: `derive(['Fix the build please',
     'Translate this into English: Привет, мир.…'])` returned Russian, so a later goal in another script renamed
-    an English session and nudged its replies (#390 review P2-2). Latin names no language (below), but it is an
+    an English session and nudged its replies. Latin names no language (below), but it is an
     answer, and this is the same first-decisive-prefix rule read in the other direction.
 
     Read as letters over prose: an owner who writes English around a pasted line in another script is English,
@@ -533,7 +535,7 @@ def derive(prompts):
 # a session derives its language from must not change under the owner, the CLI or a restart for that reason.
 # Only `work` goals are the owner's words: a free or dream goal's text is the harness's (INVITATION is about 1,644
 # Latin letters), and counting it read the loop's own prose as the human's, so a stretch queued before the
-# owner's first goal left a Chinese owner on the default (#390 review P2-3).
+# owner's first goal left a Chinese owner on the default.
 _GOALS = 'SELECT id, prompt FROM goals WHERE kind=? ORDER BY created, id LIMIT 8'
 _GOALS_ANY = 'SELECT id, prompt FROM goals ORDER BY created, id LIMIT 8'   # a database before the `kind` column
 
@@ -546,8 +548,7 @@ def _window(db):
     which is what the code before this filter did, and the next run that opens it writable adds the column.
 
     Only that one refusal is a fallback: a corrupt store, a full disk or a held lock raises for the caller
-    instead of deriving a language from a guess that then holds with `check()` for the whole session (#390
-    review P2).
+    instead of deriving a language from a guess that then holds with `check()` for the whole session.
     """
     try:
         return list(db.execute(_GOALS, ('work',)))
@@ -563,10 +564,10 @@ def owner(rt):
     `derive` is a pure function of the goal window and the window is created order, so this answer cannot drift
     between a turn, the CLI (`from_home`) and a restart; the cache below is an optimisation, not a second
     opinion, and is keyed by the window's own goal ids and their texts, not its size, so a short first goal does
-    not pin the session before one names it and a goal deleted and another added keeps the cache honest (review
-    P2: a count key served a language derived from a window that no longer exists). The texts are in the key
+    not pin the session before one names it and a goal deleted and another added keeps the cache honest (a count
+    key would have served a language derived from a window that no longer exists). The texts are in the key
     because an id is not the whole input: a goal edited in place keeps its id, and an id-only key would serve
-    the derivation of the text that is gone (review P2). No CLI path edits a prompt in place today, so this is
+    the derivation of the text that is gone. No CLI path edits a prompt in place today, so this is
     a guard on the cache's premise rather than a live bug.
     Neither cache lives in config: the setting is `--to`, and a derived name that were written there would be
     a pin `--auto` could not drop.
@@ -595,7 +596,7 @@ def from_home(home, config=None):
 
     `config` is for an op that has already read config.json and must not read it again: `agent language --to`
     writes the setting and then asks this function what it set, and a second read in between would let another
-    writer's value be reported as the one this op just wrote (#390 review P2). Passing it changes only where the
+    writer's value be reported as the one this op just wrote. Passing it changes only where the
     `language` key comes from; the store read below still happens when the config names no language.
     """
     home = Path(home)
@@ -627,10 +628,10 @@ def _reply_in(name, detail, source):
     """The nudge's text: one line, naming the owner's language and the script(s) the reply slid into.
 
     `share` is the sum of the foreign scripts, so a reply split near evenly between two of them is nudged
-    naming only the larger one and reads as if the other were the owner's (review P2, r22). Name the runner-up
+    naming only the larger one and reads as if the other were the owner's. Name the runner-up
     too when it is at least half the winner.
 
-    A `default` source names no language, as the prompt does not (#390 review P1-2): `derive` refuses Latin
+    A `default` source names no language, as the prompt does not: `derive` refuses Latin
     script because English, Spanish and French share it, so "Reply in English" told a Spanish owner who never
     ran `--to` to answer in a language that is not theirs. The nudge describes the language instead, and the
     brain reads it from the owner's own goals, which are in its history.
@@ -654,16 +655,16 @@ def check(rt, gid, text, cfg=None, due=True):
 
     `due=False` is for a reply that ends the goal on this tick (no tool call): the drift is still an event, but
     no nudge is queued for a turn that never comes, and `nudged` stays false so the cadence is not advanced by
-    it (review P2). A free-time goal (`free`, `dream`) is `due=False` for the same reason and has no next
-    graded turn: a drift there is recorded, and the prompt's language is the only thing holding it (review P2).
+    it. A free-time goal (`free`, `dream`) is `due=False` for the same reason and has no next
+    graded turn: a drift there is recorded, and the prompt's language is the only thing holding it.
     Both queries run over the goal's own rows, so the per-turn cost is bounded by this goal's history, not by the
     whole log. `EXPLAIN QUERY PLAN` on this schema shows `SEARCH events USING INDEX events_goal (goal=? AND kind=?)`
     for the first and the same index as a covering one with `rowid>?` for the second. The `json_extract` predicate
-    in the first is a filter over this goal's drift rows, not an index term (review P2: measured, and the earlier
+    in the first is a filter over this goal's drift rows, not an index term(measured, and the earlier
     wording claimed more than the plan shows).
     The event log's per-brain drift rate is therefore a count of DETECTIONS, not of nudges, and a free-time goal
     contributes detections that were never followed by a nudge: a rate that pools free and work goals mixes the
-    two populations and should be split by goal kind before it is compared (review P2, r23).
+    two populations and should be split by goal kind before it is compared.
     """
     who = owner(rt)
     scripts = who['scripts']
@@ -672,7 +673,7 @@ def check(rt, gid, text, cfg=None, due=True):
         # two shapes: its own letters are in no script the census knows (`--to ᚠᚢᚦ`), or they are split between
         # known scripts with no one in the majority (`--to ab 中文`). Either way the CLI prints a `check: false`
         # note, but a session started before or elsewhere had nothing in its log to say why no drift was ever
-        # detected (#390 review P2). A name the table does not know but that is written in a known script
+        # detected. A name the table does not know but that is written in a known script
         # (`--to Pali`, Latin letters) censuses that script and is NOT this case. One event per process per
         # resolved name, not per turn: this runs on every reply, and the answer cannot change while the process
         # holds the same config.
@@ -690,7 +691,7 @@ def check(rt, gid, text, cfg=None, due=True):
         return ''
     script, share = detail['script'], detail['share']
     # The last nudged drift, from the whole log: a LIMIT 32 window of the newest drifts forgot the nudge as soon
-    # as a goal drifted 32 more times, and the cadence then fired again early (review P2). Ask SQLite for the
+    # as a goal drifted 32 more times, and the cadence then fired again early. Ask SQLite for the
     # maximum seq with json_extract, which is how other event data is read here; a runtime attribute would be
     # lost on the daemon's restart, and the log is already the record.
     #
@@ -706,7 +707,7 @@ def check(rt, gid, text, cfg=None, due=True):
                                     (gid, last or 0)).fetchone()[0]
         nudge = due and (last is None or since >= DRIFT_EVERY)
         # `script` is the largest foreign script and `share` the sum of all of them, so the split is recorded
-        # beside them: without it the event described a reply as more Han than it was (review P2, r22).
+        # beside them: without it the event described a reply as more Han than it was.
         rt.store.event('language_drift', dict(script=script, scripts=dict(detail['scripts']),
                                               language=who['name'], share=round(share, 3),
                                               brain=sim.brain(sim.serving(rt, cfg)), nudged=nudge), gid)
@@ -714,8 +715,8 @@ def check(rt, gid, text, cfg=None, due=True):
         # A locked db or a schema drift here raises inside runtime._tick right after the reply was recorded and
         # before the inbox write, so the turn died mid-tool-call; owner() above already treats an unreadable store
         # as tolerable, and a drift event lost this turn is re-detected on the next one - not worth a dead turn
-        # (review P2). Losing it silently is its own cost, though: the event log's per-brain drift rate is what
-        # this feature is measured by, so the failure itself is recorded (review P2). If the store is the thing
+        # Losing it silently is its own cost, though: the event log's per-brain drift rate is what
+        # this feature is measured by, so the failure itself is recorded. If the store is the thing
         # that failed, the record fails the same way and is lost too: best effort, never a second exception.
         try:
             rt.store.event('drift_check_error', dict(error='%s: %s' % (type(e).__name__, str(e)[:200]),
@@ -724,7 +725,7 @@ def check(rt, gid, text, cfg=None, due=True):
             pass
         # The cadence is unknown now, but the drift is not: a turn that is due gets the nudge anyway. The caller
         # writes the inbox row in its own transaction, so one failed read or insert need not cost the nudge too,
-        # and an unnudged real drift is the silent failure this check exists to prevent (review P2 r18). A failure
+        # and an unnudged real drift is the silent failure this check exists to prevent. A failure
         # that repeats nudges again: a repeated correct nudge is visible and costs a turn, a lost one costs none.
         return _reply_in(who['name'], detail, who['source']) if due else ''
     if not nudge:

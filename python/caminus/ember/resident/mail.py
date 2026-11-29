@@ -94,7 +94,7 @@ class Mail:
                     if not error:
                         text = PEER_PREFIX + '\n' + json.dumps(m, ensure_ascii=False)
                         if gid:
-                            # `source='peer'`: a peer's message is data, not words of the human (#390 review P2).
+                            # `source='peer'`: a peer's message is data, not words of the human.
                             # Filed as '' it read as the human at every `!= 'harness'` test: up-arrow withdrew it
                             # as if the owner typed it, it lifted an interrupted goal's hold, as an answer it reset
                             # the plain-text pause, and compaction restated it as the human's own words.

@@ -308,7 +308,7 @@ def _calls_schedule(calls):
 
     A nudge queued on that tick would be an unconsumed inbox row by the next one, and `agenda.wake_due` reads any
     such row as a message that wakes the parked goal at once: the goal then takes a paid turn instead of parking,
-    and the note it was parked on never comes back (#390 Opus review P1). Same rule as `_calls_finish`: the drift
+    and the note it was parked on never comes back. Same rule as `_calls_finish`: the drift
     is still an event, and only the nudge waits for the turn it was meant to hold.
     """
     return 'schedule' in _call_names(calls)
@@ -584,8 +584,8 @@ class Runtime:
         budget - therefore rides after the history instead (see :meth:`context_message`). A memory write used
         to invalidate the cache at the first token and force a full re-read of the whole transcript."""
         # `owner` is also what `language.from_home` reads for the CLI's `agent prompt`; the two must name one
-        # language for one home, and the equality test reads a single home through both (#390 review P2). Its
-        # `source` goes with the name: a default names no language in the prompt (#390 review P1-2).
+        # language for one home, and the equality test reads a single home through both. Its
+        # `source` goes with the name: a default names no language in the prompt.
         who = language.owner(self)
         return dict(role='system', content=render_prompt(self.home, sim=sim.enabled(self),
                                                          language=who['name'], source=who['source']))
@@ -851,8 +851,10 @@ class Runtime:
             instead = (result.get('answer') or '').strip() if result['decision'] == 'denied' else ''
             if instead:
                 # "No, do this instead": the instruction is a steer on the goal, so it wins over older instructions.
-                self.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',
-                                      (action['goal'], instead, 'steer'))
+                # "No, do this instead" is the owner speaking: `''` is the human's `source` (store.NOT_THE_HUMAN
+                # names the others).
+                self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                      (action['goal'], instead, 'steer', ''))
                 self.store.event('user_message', dict(text=instead, kind='steer', via='denial'), action['goal'])
                 result = dict(result, instead=instead,
                               note='denied; your human said what to do instead (also delivered as a steer)')
@@ -1659,7 +1661,7 @@ class Runtime:
             used += len(keep)
         # A steer still waiting in the inbox counts as said: a compaction must not summarize away words the
         # human already sent, whichever path asked for it. A harness note is not the human speaking, though
-        # (#390 review P2-b: the language nudge used to be restated under the same heading): it keeps its own
+        #(the language nudge used to be restated under the same heading): it keeps its own
         # section, labelled as the harness's, and the human's own words are given the budget first.
         rows = self.store.steers(gid) + [
             dict(id='inbox-%d' % r['id'], text=r['text'], kind=r['kind'], source=r['source'])
@@ -1670,8 +1672,8 @@ class Runtime:
         peers = [st for st in rows if (st.get('source') or '') == 'peer']
         # One budget loop for the sections, newest first in each, so a tight budget keeps the latest words: the
         # human's own are given the budget before anything else, and the three together never exceed `limit`.
-        # A peer's mail keeps a third heading: it is neither the human's words nor the loop's own note (#390
-        # review P2: filed as '' it was restated under the human's heading).
+        # A peer's mail keeps a third heading: it is neither the human's words nor the loop's own note (filed as ''
+        # it would be restated under the human's heading).
         for section, label, kind_default, heading in (
                 (human, '[%s #%s] %s', 'steer',
                  '[steers and nudges, restated verbatim after compaction, newest first]\n'),
@@ -1899,7 +1901,7 @@ class Runtime:
             if r['kind']=='steers_applied':
                 # Only the human speaking is an answer. The runtime writes its own notes to the inbox too (a gate
                 # result, a drift nudge, a truncation warning, a scheduled wake-up): read as an answer, each one
-                # popped the plain-text streak and the pause never fired on a stalled goal (#390 review P1). The
+                # popped the plain-text streak and the pause never fired on a stalled goal. The
                 # writer marks those rows `source='harness'` and `steers_applied` carries `human`; an older event
                 # without the field is a human batch, as it always was. (The CASE keeps the 200-row window cheap:
                 # only the batches' own data is read, not every assistant message's.)
@@ -1914,7 +1916,7 @@ class Runtime:
         """(how, turn, count) for a plain reply, the one place `_plain_reply`'s branches live.
 
         `_plain_reply` dispatches on this and the language check reads `turn` from it, so a change to one branch
-        cannot leave the other saying a turn comes when none does (review P2: the two were written twice, and a
+        cannot leave the other saying a turn comes when none does(the two were written twice, and a
         nudge queued for a turn that never comes defers the `_finish` on the same tick). `turn` is whether a turn
         follows this reply: a reopened goal's first plain reply is prompted on, its second finishes; an answer to
         the human's question is told to carry on; otherwise the third plain reply in a row pauses the goal.
@@ -1934,11 +1936,11 @@ class Runtime:
         complete again (it was nudged back to work instead, and with nothing left to do it re-ran its done check in a
         loop until it was stopped); mid-goal, an answer to their message is told to carry on, not scolded or counted.
         `dispatch` is `_plain_dispatch(gid)` when the caller already asked for it (the language check in `_tick`
-        needs its `turn` too, and two calls were two extra `_answering` queries per plain reply - review P2)."""
+        needs its `turn` too, and two calls were two extra `_answering` queries per plain reply)."""
         if dispatch and dispatch[2] and dispatch[2] != self.plain_replies.get(gid, 0) + 1:
             # The caller's snapshot is stale: a write between `_tick`'s dispatch and this call moved the reply run.
-            # Re-committing it blind would count this reply at the old place and drop or double the run (#390 review
-            # F1). Asking again is one `_answering` query, paid only on the branch that already counted replies.
+            # Re-committing it blind would count this reply at the old place and drop or double the run.
+            # Asking again is one `_answering` query, paid only on the branch that already counted replies.
             dispatch = None
         how, turn, count = dispatch or self._plain_dispatch(gid)
         prompted=self.__dict__.setdefault('_reopen_prompted',set())
@@ -2473,21 +2475,21 @@ class Runtime:
             # turn when it is due (issue #354); the prompt names the language, this is what holds a brain that
             # drifts past it anyway. `due` is whether a turn follows this reply. Tool calls do; a plain reply
             # ends the goal only on the paths below that finish or pause it, and a loop-gated one leaves the
-            # plain-text nudge behind, so its drift is nudged rather than recorded one turn late (review P2).
+            # plain-text nudge behind, so its drift is nudged rather than recorded one turn late.
             # A nudge for a turn that never comes is worse than late: the unconsumed inbox row would defer the
             # completion `_finish` makes on this very tick.
             plain = not reply.get('tool_calls')
             # A reply that calls `finish` ends the goal on this tick too: the action runs before the next turn and
             # `_finish` defers whenever an unconsumed inbox row waits. A tool-call reply generally does leave a
             # turn, so `follows` starts True, but this one must not queue the nudge that would defer its own
-            # completion (review P1). The drift is still an event; only the nudge is withheld.
+            # completion. The drift is still an event; only the nudge is withheld.
             # A reply that calls `schedule` parks the goal, and `agenda.wake_due` wakes a parked goal on any
             # unconsumed inbox row: a nudge queued here would read as a message and bring the goal back on the
-            # next tick, a paid turn instead of the sleep it asked for (#390 Opus review P1). Withheld the same
+            # next tick, a paid turn instead of the sleep it asked for. Withheld the same
             # way, so the nudge rides the wake-up turn, which is the turn it was meant to hold.
             # Free time (`free`, `dream`) is not graded and has no next graded turn: `check`'s docstring says a
             # drift there is recorded and never nudged, and only the plain branch below honoured it — a tool-call
-            # reply on a free goal was nudged anyway (review P2). `kind` is read for every reply now, not just a
+            # reply on a free goal was nudged anyway. `kind` is read for every reply now, not just a
             # plain one, so the tool-call branch can honour the same rule.
             kind = g.get('kind', 'work')      # (the row read at the top of the tick; `update` cannot change `kind`)
             calls = reply.get('tool_calls')
@@ -2497,18 +2499,18 @@ class Runtime:
                 # A plain reply leaves a turn only on the branches `_plain_reply` takes, and every branch that
                 # does not take one finishes or pauses the goal. Default False: a loop-gated reply sets it from
                 # the dispatch, and a reply that finishes (`loop_gates` off, a FREE kind) must not queue a nudge
-                # the `_finish` on this same tick would defer (review P2).
+                # the `_finish` on this same tick would defer.
                 follows = False
                 if kind not in FREE_KINDS and self.loop_gates:
                     # Computed here and handed to `_plain_reply` below, after the language check. That check only
                     # reads the store and writes an event and an inbox row; the dispatch's inputs
                     # (`plain_replies`, `_answering`) are not touched between the two, so asking again there
-                    # would be a second answer, not a fresher one (r22 review P2: invariant, no change needed).
+                    # would be a second answer, not a fresher one.
                     dispatch = self._plain_dispatch(gid)
                     follows = dispatch[1]
             # The answering brain's config is named here rather than left to `sim.serving`'s second read: a fallback
             # turn's drift must be stamped with the model that wrote it, and passing the agent's `rt.config` instead
-            # would mislabel exactly that turn (#390 review F2).
+            # would mislabel exactly that turn.
             if (note := language.check(self, gid, reply.get('content') or '',
                                        cfg=getattr(self.model, 'config', None) or self.config, due=follows)):
                 with self.store.transaction():

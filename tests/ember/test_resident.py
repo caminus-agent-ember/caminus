@@ -31,7 +31,7 @@ from caminus.ember import bridge as human_bridge
 ap=argparse.ArgumentParser();ap.add_argument('--scratch',required=True);ap.add_argument('-k',action='append',default=[],metavar='PATTERN');A=ap.parse_args()
 S=Path(A.scratch).resolve();S.mkdir(parents=True,exist_ok=True)
 BOOT="import sys;sys.path.insert(0,sys.argv[1]);from caminus.__main__ import main;sys.argv=sys.argv[1:];sys.exit(main())"
-# A `default` language names no language in the prompt or the drift nudge (#390 review P1-2): `derive` refuses
+# A `default` language names no language in the prompt or the drift nudge: `derive` refuses
 # Latin script (English, Spanish and French share it), so the fallback name English is only a label, and
 # "Your human works in English" told a Spanish owner who never ran `--to` to write in a language that is not
 # theirs. Both describe the language instead; a `config` or a derived name is still written as such.
@@ -500,10 +500,10 @@ class Resident(unittest.TestCase):
         self.assertNotIn('finished',[e['kind'] for e in events])
 
     def test_a_drifting_plain_reply_still_pauses_the_goal_after_three(self):
-        # #390 review P1: the language nudge is a note the runtime writes to the inbox, not the human speaking.
+        # the language nudge is a note the runtime writes to the inbox, not the human speaking.
         # `_answering` read the `steers_applied` batch it arrived in as their answer, and `_plain_reply`'s `asked`
         # branch popped the streak and queued "carry on"; with DRIFT_EVERY == PLAIN_TEXT_LIMIT == 3 the pause
-        # never fired (the reviewer reproduced 12 plain replies staying `working`). A drifting reply is still a
+        # never fired (twelve plain replies in a row stayed `working`). A drifting reply is still a
         # plain reply: three in a row pause the goal, whatever notes the runtime queued along the way.
         self.gates_on()
         chinese=('\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002')
@@ -525,7 +525,7 @@ class Resident(unittest.TestCase):
         self.assertEqual([a['human'] for a in applied],[False],'the batch is the runtime\'s own note, not theirs')
 
     def test_a_stale_plain_dispatch_is_asked_again_not_recommitted(self):
-        # #390 review F1: `_tick` computes `_plain_dispatch(gid)` before the language check writes an event and an
+        # `_tick` computes `_plain_dispatch(gid)` before the language check writes an event and an
         # inbox row, then `_plain_reply` re-committed that snapshot with `self.plain_replies[gid]=count`. Today
         # nothing between the two moves the run, so this is an invariant, not a live bug; the guard makes it one the
         # code holds instead of one the comment claims. Handed a snapshot that disagrees with the live run, the reply
@@ -543,9 +543,9 @@ class Resident(unittest.TestCase):
         finally:rt.mail.close();rt.store.close()
 
     def test_the_language_check_is_handed_the_answering_brains_config(self):
-        # #390 review F2: `check` was called without `cfg`, so the drift event's brain came from a second read of
-        # `rt.model.config` inside `sim.serving`. Today that is the same dict as `rt.config`, which is why the review
-        # called it an invariant rather than a bug; a fallback turn is where the two can differ. The contract pinned
+        # `check` was called without `cfg`, so the drift event's brain came from a second read of
+        # `rt.model.config` inside `sim.serving`. Today that is the same dict as `rt.config`, which is why this was
+        # called an invariant rather than a bug; a fallback turn is where the two can differ. The contract pinned
         # here is the call itself: `_tick` hands `check` the answering model's own config object, not a re-read.
         from caminus.ember.resident import language as langmod
         zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
@@ -572,7 +572,7 @@ class Resident(unittest.TestCase):
         finally:rt.mail.close();rt.store.close()
 
     def test_a_humans_message_still_answers_a_plain_reply(self):
-        # the other side of #390's P1 fix: a row the human wrote is not marked `harness`, so a plain reply to their
+        # a row the human wrote is not marked `harness`, so a plain reply to their
         # message is still told to carry on and still starts the streak over. Their messages did not get quieter.
         self.gates_on()
         self.replies(call('define_done',dict(check='the file exists')))
@@ -1890,7 +1890,7 @@ if name == 'weasyprint': (site / 'weasyprint.py').write_text(os.environ['FAKE_WE
             inbox=[r['text'] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=?',(gid,))]
             self.assertTrue(any('read its first error' in t and 'asked for by your human' in t for t in inbox))
             self.assertTrue(rt.store.pending_request(gid,'interrupt'),'the reply being written is dropped')
-            # #390 review P1: the note is the runtime's own, not the human speaking. Inserted with three columns,
+            # the note is the runtime's own, not the human speaking. Inserted with three columns,
             # `source` took its '' default (the human), so `_answering` read the advisor's note as their answer
             # and the plain-text pause reset on a stalled goal, the very behaviour this PR fixes elsewhere.
             rows=list(rt.store.db.execute("SELECT text,source FROM inbox WHERE goal=? AND text LIKE '%read its "
@@ -2694,7 +2694,7 @@ for line in sys.stdin:
             self.assertEqual(rec['brain'],dict(provider='',model='local-27b',effort=''),
                              'the predictor names the brain that wrote the prediction')
             # the rewrite routes through the same validation the tool uses: restating a prediction field is the
-            # rewording the reviewer reproduced, whatever action name carries it in
+            # rewording this guards against, whatever action name carries it in
             with self.assertRaises(ValueError):
                 simmod.tool(rt,gid,dict(action='record',id=rec['id'],status='observed',observed='CI green',
                                         change='a different change',predicted='a different prediction'))
@@ -2825,7 +2825,7 @@ for line in sys.stdin:
         body=json.dumps(sent[-1])
         self.assertIn('[nudge #',body)
         self.assertIn('Reply in '+REPLY_LANGUAGE,body,
-                      'the goal names no language (Latin script), so the nudge describes it (#390 P1-2)')
+                      'the goal names no language (Latin script), so the nudge describes it')
         self.assertIn(REPLY_LANGUAGE,json.dumps(sent[0]))
         self.assertEqual([x['kind'] for x in self.steers(goal['id'])],['nudge'])
 
@@ -2844,7 +2844,7 @@ for line in sys.stdin:
     def test_a_fully_quoted_foreign_sentence_is_not_a_drift(self):
         # a quotation is a citation, not the reply's language: an owner who quotes a whole foreign sentence inside a
         # correct English reply must not be nudged, even though the quoted characters are most of its units (#354
-        # review P2). A straight apostrophe (`don't`) is not read as an opening quote.
+        # . A straight apostrophe (`don't`) is not read as an opening quote.
         from caminus.ember.resident import language
         self.assertIsNone(language.drift(
             "The reply said '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002' and then opened it.",
@@ -2863,7 +2863,7 @@ for line in sys.stdin:
         self.assertEqual(self.steers(goal['id']),[])
 
     def test_every_derived_language_name_has_a_script_table(self):
-        # review P2 (r18): `check`'s "no script table" event only fires for `source == 'config'`, so a name that
+        # `check`'s "no script table" event only fires for `source == 'config'`, so a name that
         # is DERIVED (`derive` -> `_LANG_OF`) and has no table would leave the drift check switched off with
         # nothing in the log saying why. That branch is unreachable only while every `_LANG_OF` value has a table;
         # this is that invariant, so adding a script to `_LANG_OF` without a table fails here rather than
@@ -2872,7 +2872,7 @@ for line in sys.stdin:
         derived=sorted(set(language._LANG_OF.values()))
         self.assertEqual([n for n in derived if not language.named(n,'derived')['scripts']],[],'each derived name censuses')
         # and the guard's premise holds the other way too: a DERIVED name is never read from its own spelling, so
-        # a table-less one stays `()`. A *configured* name is (r24), which is the P2's safer shape: `--to Pali`
+        # a table-less one stays ``. A *configured* name is, which is the safer shape: `--to Pali`
         # used to switch the whole check off and left a session unheld with one log line as evidence.
         self.assertEqual(language.named('Pali','derived')['scripts'],())
         self.assertEqual(language.named('Pali','config')['scripts'],('Latin',),'a configured name censuses its own script')
@@ -2881,13 +2881,13 @@ for line in sys.stdin:
                          'a name whose letters are in no known script is still off')
 
     def test_a_multiline_quotation_stays_in_the_census_in_every_quote_form(self):
-        # review P2 (r18), then r24: bounding a quote pair to one line buys the stray-quote fix at a cost - a genuine
+        # Bounding a quote pair to one line buys the stray-quote fix at a cost - a genuine
         # quotation that spans lines is no longer read as a citation, so its units stay in the census and a short
-        # English reply around it measures as Han. r24 made that bound uniform: the typographic forms used to cross
-        # lines, and a pair opened in one paragraph and closed in another swallowed the prose between them (#390
-        # review P2-2, 73 characters in and 6 out). The cost is now the same in every form, and this is the
+        # English reply around it measures as Han. The bound is uniform: the typographic forms used to cross
+        # lines, and a pair opened in one paragraph and closed in another swallowed the prose between them (73
+        # characters in and 6 out). The cost is now the same in every form, and this is the
         # boundary, measured: restating it for one form only is how this test went stale against the fix (CI
-        # resident, head 1ee6bca: the typographic half still asserted the pre-r24 behaviour). A miss would be the
+        # caught the typographic half still asserting the pre-fix behaviour). A miss would be the
         # silent failure this feature exists to prevent, a nudge is visible and cheap, so the bound stays.
         from caminus.ember.resident import language
         zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
@@ -2901,7 +2901,7 @@ for line in sys.stdin:
                               'the same paragraph in one-line %s quotes is a citation'%form)
 
     def test_a_stray_straight_quote_does_not_blind_the_rest_of_the_reply(self):
-        # review P2 (r16): `_QUOTED` paired two strays across a newline and dropped everything between them, so a
+        # `_QUOTED` paired two strays across a newline and dropped everything between them, so a
         # genuine drift after a markdown attribute (`href="x`) was never censused. The straight-quote pair is now
         # bounded to one line: two strays on different lines no longer pair, and a real one-line citation is still
         # dropped as before. The first assertion is the defect (old census was {'Latin': 4}, no drift); the second
@@ -2916,7 +2916,7 @@ for line in sys.stdin:
                          'a one-line quotation is still a citation and stays out of the census')
 
     def test_short_straight_quoted_labels_are_terms_and_a_language_quote_is_still_a_citation(self):
-        # review P2 (r23): the straight-quote pair is only a quotation because of its punctuation, and a narration
+        # the straight-quote pair is only a quotation because of its punctuation, and a narration
         # that labels four flags (`set the flag "开" and the label "关"`) put a drifting reply's every foreign unit
         # inside one-line pairs, so `prose()` dropped them and the census was pure English: a drift that never fired.
         # The span's units decide now. The first probe is the defect (old census was {'Latin': 2}, drift None).
@@ -2930,7 +2930,7 @@ for line in sys.stdin:
         # still apostrophes (the closing-quote guard above), so the count is the narration around them
         self.assertIsNone(language.drift('Set the flag "on" and the label "off" today.',('Latin',)),
                           'labels in the owner\'s own script change nothing')
-        # and a whole quoted sentence is still a citation at any length: the floor must not re-open r21
+        # and a whole quoted sentence is still a citation at any length: the floor must not re-open that
         han='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
         self.assertIsNone(language.drift('He said "'+han+'" and opened it.',('Latin',)),
                           'a quoted foreign sentence is still a citation')
@@ -2938,7 +2938,7 @@ for line in sys.stdin:
                          'ten units clears the floor: a quote of that length is a citation, not a label')
 
     def test_a_typographic_quotation_is_bounded_to_one_line_and_a_short_label_is_kept(self):
-        # review P2-2 (r24): the typographic pair had no line bound, unlike the straight pair, so a quotation opened
+        # the typographic pair had no line bound, unlike the straight pair, so a quotation opened
         # in one paragraph and closed in another censused away the prose between them (`“Run summary:\n…\n” done`
         # was 39 characters in, 6 out) and a reply could never drift inside it. The line bound is the fix; a quoted
         # sentence on one line is still a citation, and a short curly-quoted label is still the reply's own word.
@@ -2953,7 +2953,7 @@ for line in sys.stdin:
         one_line='\u201c'+han.replace('\n',' ')+'\u201d done'
         self.assertEqual(language.units(one_line),({'Latin': 1}, 1),
                          'a one-line curly quotation is still a citation')
-        # and the floor is one rule for every form: `“开”` is the same label as `"开"` (#354 review P2, r23)
+        # and the floor is one rule for every form: `“开”` is the same label as `"开"`
         labels='Flags \u201c\u5f00\u201d \u201c\u5173\u201d set.'
         self.assertEqual(language.units(labels),({'Latin': 2, 'Han': 2}, 4),
                          'a short curly-quoted label is not a citation')
@@ -2961,7 +2961,7 @@ for line in sys.stdin:
                           'nor does a short curly-quoted label make English prose a drift')
 
     def test_a_reply_is_censused_in_one_prose_pass_and_prose_is_not_idempotent(self):
-        # rev-muse P2 on `58d39b8`: `units()` handed `prose(text)` to `_census`, which applied `prose()` again, and
+        # `units` handed `prose(text)` to `_census`, which applied `prose` again, and
         # the quote floor reached the same private counter, so the text the checker recorded and the text the floor
         # measured were two passes whose agreement nothing pinned. Ordinary replies strip to a fixed point, so no
         # wrong nudge was reproduced then; a quote/tick shape like this one is not a fixed point (`"`"`x开x"` reads
@@ -2974,7 +2974,7 @@ for line in sys.stdin:
         self.assertEqual(language.prose(tricky),q+' x\u5f00x'+q,'one pass keeps the reply it reads')
         self.assertEqual(language.units(tricky),({'Latin': 2, 'Han': 1}, 3),
                          'one prose pass per reply: the old census was ({}, 0) here (the defect)')
-        # the floor is still on the span's units, and the two forms of the r23 label pin still read the same
+        # the floor is still on the span's units, and the two forms of the label pin still read the same
         labels='Flags "\u5f00" "\u5173" "\u505c" "\u8d70" set.'
         self.assertEqual(language.units(labels),({'Latin': 2, 'Han': 4}, 6),'a short label is still a term')
         # and the clause pass under a spaceless owner takes the clauses `prose()` already produced
@@ -2986,7 +2986,7 @@ for line in sys.stdin:
         self.assertAlmostEqual(hit[1],11/14,places=6,msg="the share is the sum of the foreign clause's units")
 
     def test_the_prompt_op_and_a_live_session_name_the_same_language(self):
-        # review P2 (r16): `agent prompt` reads the language through `language.from_home` and a live session
+        # `agent prompt` reads the language through `language.from_home` and a live session
         # through `language.owner`; they agree by construction (config `language`, then the same goal window
         # through `derive`) but nothing bound them. This reads ONE home through both for the three sources -
         # derived goals, a named config, and a config the session cannot read - so a change to either path alone
@@ -3017,7 +3017,7 @@ for line in sys.stdin:
     def test_an_unbalanced_fence_is_blinded_like_a_closed_one(self):
         # a reply cut off mid-block (or a ```markdown that never closes) has no closing fence; the code body is not
         # the reply's language, so the narration must be censused alone. With the body left in, its CJK literals
-        # outweigh the narration and a correct English reply drifts (#354 review P2).
+        # outweigh the narration and a correct English reply drifts.
         from caminus.ember.resident import language
         fenced=('Checked the store, then wrote the fixture:\n```python\ndoc = "\u6587\u4ef6\u5728"\n'
                 'more("\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002")\n')
@@ -3052,7 +3052,7 @@ for line in sys.stdin:
         self.assertTrue(any(d['nudged'] for d in drifts[language.DRIFT_EVERY:]),'the interval brings the nudge back')
 
     def test_calls_finish_reads_every_shape_the_normalizer_emits(self):
-        # #390 review P2: `_calls_finish` reads a call's name over the OpenAI and flat shapes, so an adapter shape
+        # `_calls_finish` reads a call's name over the OpenAI and flat shapes, so an adapter shape
         # neither covers would read as "not a finish" and the drift nudge it queued would defer the `_finish` on the
         # same tick. Every adapter reply passes through `Model._message` before `_tick` sees it (`complete` returns
         # its output for OpenAI, the streamed reply, and the Anthropic tool_use blocks): it validates each call and
@@ -3067,7 +3067,7 @@ for line in sys.stdin:
             self.assertTrue(_calls_finish(out['tool_calls']),raw)
             self.assertEqual([c['function']['name'] for c in out['tool_calls']],['finish'],
                              'the normalizer emits one shape whatever the adapter sent')
-        # The shapes the review named never reach the tick: the normalizer refuses them instead of storing a reply
+        # The shapes named above never reach the tick: the normalizer refuses them instead of storing a reply
         # whose finish would read as "not a finish".
         for bad in (['finish'],[dict(id='c3',function='finish')],[dict(id='c4',function=dict(name=7,arguments='{}'))]):
             with self.assertRaises((ValueError,TypeError)):
@@ -3086,7 +3086,7 @@ for line in sys.stdin:
                          ('English',['Latin'],'default',True),'no setting and no derivation: the default')
         self.assertIn('--to LANGUAGE',out['note'],'the default says it is one, and how to name a language')
         text=self.cmd('prompt',[])['prompt']
-        self.assertNotIn('Your human works in',text,'the default names no language (#390 review P1-2)')
+        self.assertNotIn('Your human works in',text,'the default names no language')
         self.assertIn(REPLY_LANGUAGE,text)
         out=self.cmd('language',['--to','Chinese'])
         self.assertEqual(out,dict(language='Chinese',scripts=['Han'],source='config',check=True))
@@ -3111,7 +3111,7 @@ for line in sys.stdin:
         self.assertIsNone(language.derive(['Fix the failing push step. ```\u5206\u652f\u5df2\u63a8\u9001\u3002```']),
                           'a fenced block is not the owner\'s prose')
         self.assertIsNone(language.derive(['ok']),'too few letters cannot name a language')
-        # review P2 (answered, not a defect): a reply of pure kana with no kanji is Japanese, not Chinese.
+        # (answered, not a defect): a reply of pure kana with no kanji is Japanese, not Chinese.
         # `per` holds no Han at all there, so the Han branch never runs and the Kana majority decides.
         self.assertEqual(language.derive(['\u306f\u3044\u3001\u305d\u3046\u3067\u3059\u3002'])['name'],'Japanese',
                          'pure kana, no kanji, is still Japanese')
@@ -3134,7 +3134,7 @@ for line in sys.stdin:
         self.assertIn('--to LANGUAGE',out['note'])
 
     def test_a_plain_japanese_goal_names_japanese_and_its_reply_is_held(self):
-        # #390 review P1(a): `_decisive` ran the DERIVE_SHARE test on the largest SINGLE script, so a plain
+        #(a): `_decisive` ran the DERIVE_SHARE test on the largest SINGLE script, so a plain
         # Japanese goal (Han 15 against Kana 11: Han is .58 of the letters) derived nothing, `owner` fell back to
         # the default and `check` held every correct Japanese reply to `('Latin',)`. Han and Kana are pooled for
         # the share now, which is what the module docstring and the docs row already said they were.
@@ -3149,7 +3149,7 @@ for line in sys.stdin:
         self.assertEqual((language.derive([jp])['name'],language.derive([jp])['scripts']),('Japanese',('Han','Kana')),
                          'kanji and kana together are the one language the goal is written in')
         self.assertEqual(language.derive([jp2])['name'],'Japanese')
-        # the consequence the review names: measured against Latin, a correct reply is a Kana drift
+        # the consequence: measured against Latin, a correct reply is a Kana drift
         self.assertEqual(language.drift(reply,('Latin',)),('Kana',1.0),'the pre-fix consequence, pinned')
         self.assertIsNone(language.drift(reply,('Han','Kana')),'a correct Japanese reply is not a drift')
         # and through `check`, which is what the turn actually calls
@@ -3166,10 +3166,10 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_kanji_heavy_japanese_goal_is_named_japanese_too(self):
-        # #390 P1 fix, my own review at c758faa: `_pooled` named Kana only at `KANA_SHARE` (.15) of the
+        # `_pooled` named Kana only at `KANA_SHARE` (.15) of the
         # Han+Kana pool, so a kanji-heavy goal missed it — `国際化対応を実装` is 7 Han and 1 Kana (.125),
         # `依存関係を整理` is 6 and 1 — derived `Chinese`, and every correct Japanese reply of such a session
-        # was a Kana drift against `('Han',)`: the review's P1 consequence in a narrower shape. Chinese prose
+        # was a Kana drift against `('Han',)`: the same wrong verdict at a narrower share. Chinese prose
         # has no kana at all, so any kana in the pool answers it. Measured over 13 real Japanese goals and 15
         # Chinese ones: no threshold from .15 down to .01 misnamed a single Chinese goal as Japanese, and every
         # threshold above .01 still missed 8 of the 13 Japanese ones.
@@ -3183,7 +3183,7 @@ for line in sys.stdin:
         for zh in ('修复登录接口的 bug', '更新设计文档', '整理依赖关系', '给 CLI 加一个 --json 选项'):
             self.assertEqual(language.derive([zh])['name'], 'Chinese', zh)
         # the cost this fix removes, pinned the other way now: `修复 docs 里的テスト` is 4 Han and 3 KATAKANA
-        # with no hiragana — a borrowed term, not Japanese prose — so the goal stays Chinese (#390 review P2)
+        # with no hiragana — a borrowed term, not Japanese prose — so the goal stays Chinese
         self.assertEqual(language.derive(['修复 docs 里的テスト'])['name'], 'Chinese',
                          'an unquoted KATAKANA term is a loanword, not the owner writing Japanese')
         # the split inside the pool, spelled out: same "Kana present", two answers
@@ -3193,7 +3193,7 @@ for line in sys.stdin:
                          'one hiragana particle is Japanese grammar')
         # a goal written entirely in katakana is still Japanese: no Han prose to be Chinese around
         self.assertEqual(language.derive(['テストをなおして'])['name'], 'Japanese', 'katakana terms, hiragana grammar')
-        # the shape a term actually arrives in, a quotation, stays out of the census (#390 review P2, r23)
+        # the shape a term actually arrives in, a quotation, stays out of the census
         self.assertEqual(language.derive(['把 docs 里的「テスト」这一节改掉'])['name'], 'Chinese',
                          'a quoted kana term is a citation, not the owner\'s prose')
         # the limit that no kana rule can fix: a goal of kanji only is the same letters as Chinese, so it
@@ -3206,7 +3206,7 @@ for line in sys.stdin:
                          'an unquoted hiragana word still reads as Japanese prose: the documented cost')
 
     def test_a_quotation_in_the_owner_s_own_script_stays_in_the_census(self):
-        # #390 review P2 (r25): `_strip_quoted` dropped every same-line span of >=3 units regardless of script, so
+        # `_strip_quoted` dropped every same-line span of >=3 units regardless of script, so
         # an English owner's reply that quotes a long English passage and then writes one Chinese sentence
         # censused as Han 1.0 with own 0 -- a drift the owner never wrote. The review's rule ("strip a span only
         # when its dominant script differs from the surrounding prose") does not fix its own example: the
@@ -3224,7 +3224,7 @@ for line in sys.stdin:
         hit = language.drift_detail(reply, ('Latin',))
         self.assertEqual((hit['own'], hit['total']), (13, 29),
                          'the owner has units in a reply that quotes them: not a whole-reply drift')
-        # and a quotation in ANOTHER script is still a citation, in every form (the r21/r23 rule must not regress)
+        # and a quotation in ANOTHER script is still a citation, in every form (that rule must not regress)
         han = '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
         for q in ('"%s"' % han, '\u201c%s\u201d' % han, '\u300c%s\u300d' % han, '\u00ab%s\u00bb' % han):
             self.assertIsNone(language.drift('He said %s and opened it.' % q, ('Latin',)),
@@ -3233,7 +3233,7 @@ for line in sys.stdin:
         self.assertIn('Han', language.units('He said "%s"' % han, ('Han',))[0])
 
     def test_a_name_s_word_split_reads_every_letter_not_only_ascii(self):
-        # #390 review P2 (r25): `_known` split the name with `[a-z]+`, so an accented or non-Latin word was
+        # `_known` split the name with `[a-z]+`, so an accented or non-Latin word was
         # invisible: `_known('Français')` and `_known('Español')` both returned () and the fallback censused the
         # name's own letters. A Unicode word pattern keeps each word whole, so a table word inside a mixed
         # spelling is found again.
@@ -3251,7 +3251,7 @@ for line in sys.stdin:
         self.assertEqual(language._known('Zhuang'), (), 'a word containing a code is not the code')
 
     def test_a_third_script_majority_is_not_pooled_into_han_and_kana(self):
-        # #390 review P2 (r25): `_pooled` pooled Han+Kana whenever the pool merely tied or beat the largest
+        # `_pooled` pooled Han+Kana whenever the pool merely tied or beat the largest
         # single script, so two minorities outvoted a third script's plurality: `{'Han':6,'Kana':5,'Cyrillic':10}`
         # named Han a corpus whose largest single script is Cyrillic. The pool names a language only when it
         # CONTAINS the largest single script, which is the Japanese case (Han or Kana is itself the largest) and
@@ -3270,7 +3270,7 @@ for line in sys.stdin:
         self.assertEqual(language._pooled({'Han': 15, 'Kana': 11}, 26, 0), ('Han', 1.0))
 
     def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
-        # #390 review P1(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
+        #(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
         # `ember-next` without backticks was Han 15 against Latin 33, `derive` returned None, and each correct
         # Chinese reply was nudged back to the default. A path, a module or a branch name is a term, not the
         # owner's prose: `_written` leaves its Latin letters out of the census and only Latin (`修复` next to a
@@ -3296,7 +3296,7 @@ for line in sys.stdin:
                           'an English goal around a path is still a Latin corpus')
         # a spaceless script inside an identifier-shaped token is still the owner's word
         self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2,0))
-        # #390 review P2 (r27): the cost the docstring names, pinned so it is a decision and not a surprise. A
+        # the cost the docstring names, pinned so it is a decision and not a surprise. A
         # hyphenated English word is shaped exactly like `ember-next` -- lowercase words joined by hyphens -- so
         # no rule can discount the second and keep the first; `_identifier` sees the same token either way. The
         # Latin in `well-known` therefore leaves the census, and what it can move is the answered direction: the
@@ -3324,11 +3324,11 @@ for line in sys.stdin:
         self.assertEqual((hyphen.get('Latin', 0), spaced.get('Latin', 0)), (0, 9))
 
     def test_a_language_named_by_its_word_or_its_iso_code_censuses_its_script(self):
-        # #390 review P2-1: `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,
+        # `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,
         # `zh-CN`, `zh` and `ja` were unknown and fell back to their own Latin letters: a session set up with any
         # of them censused Latin and held every correct Chinese reply as a drift. The language word inside the
         # name and an ISO 639 code both name the script now; a name whose letters name no script still falls back
-        # to its spelling (Pali, Runic), which is the r24 shape and is pinned below.
+        # to its spelling (Pali, Runic), which is the same shape and is pinned below.
         from caminus.ember.resident import language
         for name in ('Simplified Chinese','Chinese (Simplified)','Traditional Chinese','zh-CN','zh','zh_TW',
                      'zh-Hans'):
@@ -3352,7 +3352,7 @@ for line in sys.stdin:
         self.assertEqual(language.named('\u16a0\u16a2\u16a6\u16a8','config')['scripts'],())
 
     def test_a_latin_goal_pins_the_session_against_a_later_one_in_another_script(self):
-        # #390 review P2-2: a Latin prefix returned None and the loop went on, so any of the first eight goals
+        # a Latin prefix returned None and the loop went on, so any of the first eight goals
         # could rename a Latin-script session. `derive(['Fix the build please', 'Translate this into English:
         # ...'])` returned Russian, the cached prompt flipped and every English reply was nudged toward Russian.
         # A decisively Latin prefix is an answer - the documented default - and stops the read, the same
@@ -3372,7 +3372,7 @@ for line in sys.stdin:
         self.assertIsNone(language.drift('I opened the pull request and pushed the branch.',('Latin',)))
 
     def test_free_time_goals_are_not_the_owners_words_when_the_language_is_derived(self):
-        # #390 review P2-3: `_GOALS` had no `kind` filter, so a free or dream goal - whose text the harness
+        # `_GOALS` had no `kind` filter, so a free or dream goal - whose text the harness
         # writes, and whose INVITATION is about 1,644 Latin letters - was read as the owner's goals. A stretch
         # queued before the owner's first goal left a Chinese owner on the default for the rest of the window.
         from caminus.ember.resident import language
@@ -3401,7 +3401,7 @@ for line in sys.stdin:
                          'a stretch is the harness writing, not the owner')
 
     def test_a_database_before_the_kind_column_still_derives_a_language(self):
-        # #390 review P2-3, the other side: `from_home` opens the store read-only and cannot migrate it, so a
+        # the other side: `from_home` opens the store read-only and cannot migrate it, so a
         # home written before `goals.kind` existed would raise on the filtered query and every session of it
         # would keep the default. `_window` falls back to every goal there, which is what the code read before
         # the filter, and the next writable open adds the column.
@@ -3426,7 +3426,7 @@ for line in sys.stdin:
             st.close()
         # a database that is broken in another way is not an old one: the fallback catches only a missing
         # `kind` column, so a store that cannot be read raises for the caller instead of deriving a language
-        # from the unfiltered query and holding it for the whole session (#390 review P2-3).
+        # from the unfiltered query and holding it for the whole session.
         broken=sqlite3.connect(':memory:')
         try:
             self.assertRaises(sqlite3.OperationalError,language._window,broken)   # no `goals` table at all
@@ -3438,7 +3438,7 @@ for line in sys.stdin:
             broken.close()
 
     def test_a_request_answer_is_a_harness_note_and_a_compaction_restates_both_labels(self):
-        # #390 review P2-4 (growth): the new `inbox.source` replaced the leading-`[` convention, and the
+        # 4 (growth): the new `inbox.source` replaced the leading-`[` convention, and the
         # answer-to-a-request row was the one writer still leaving it untagged, so `_answering` read the
         # runtime's own note as the human speaking. It is `source='harness'` now. The restate loop also names
         # the default kind in the same tuple as the label, so the two cases cannot drift apart.
@@ -3479,7 +3479,7 @@ for line in sys.stdin:
         self.assertIsNone(language.drift(zh,('Han',)),'English terms inside Chinese clauses are not a drift')
         self.assertEqual(language.drift('I pushed the branch and opened the pull request against ember-next, '
                                         'please review it.',('Han',))[0],'Latin','an English reply still drifts')
-        # review P2 (r15): dropping every Latin run of every clause that carries one Han unit went too far. An
+        # dropping every Latin run of every clause that carries one Han unit went too far. An
         # English reply with one Han term per clause is English, not Han, and was measured as a Han reply with
         # no drift at all. The clause decides: Latin that out-measures the owner's script in its own clause is
         # that clause's language. The Chinese shapes above stay held, which the assertions above pin.
@@ -3493,14 +3493,14 @@ for line in sys.stdin:
                      '\u91cc\uff0c\u5df2\u7ecf\u4fee\u4e86\u3002'):
             self.assertIsNone(language.drift(held,('Han',)),
                               'a Chinese clause with more Han than Latin still borrows its terms: %s' % held)
-        # the reverse shape the review describes cannot come up: `_without_borrowed` runs only for a spaceless
+        # the reverse shape cannot come up: `_without_borrowed` runs only for a spaceless
         # owner's script, so an English owner's reply is measured as written and a Latin run is never dropped.
         english_owner='The \u6f22\u5b57 policy is complex. Each \u5b57 clause carries a glyph.'
         self.assertIsNone(language.drift(english_owner,('Latin',)),
                           'a Latin owner is measured as written: this reply is 8 Latin of 10 units')
 
     def test_a_short_reply_entirely_in_another_script_is_still_a_drift(self):
-        # review P2: MIN_UNITS was the floor for both shapes, so a reply with no unit in the owner's script at all
+        # MIN_UNITS was the floor for both shapes, so a reply with no unit in the owner's script at all
         # ("好的。完成了。" is 5 units) was never an event or a nudge, however many arrived. A whole reply in
         # another script is that language from WHOLE_MIN_UNITS on; the 6-unit floor still holds the mixed shape,
         # where a word or a path in another script is not a language.
@@ -3509,7 +3509,7 @@ for line in sys.stdin:
         self.assertEqual(language.drift('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002',('Latin',)),('Han',1.0),
                          'a short reply entirely in another script is a drift')
         self.assertIsNone(language.drift('\u6587\u4ef6',('Latin',)),
-                          'a bare two-character path is a fragment, not a reply (review P2)')
+                          'a bare two-character path is a fragment, not a reply')
         self.assertEqual(language.drift('\u6587\u4ef6\u5728',('Latin',)),('Han',1.0),
                          'a reply of three units and none of the owner\'s is a drift')
         self.assertIsNone(language.drift('\u597d',('Latin',)),'one unit cannot name a language')
@@ -3519,7 +3519,7 @@ for line in sys.stdin:
                           'a fenced block is still not prose')
 
     def test_the_floor_decision_reads_the_owners_own_units_not_the_total(self):
-        # review P2: the mixed-shape floor tested the reply's total, so a mostly-Chinese reply whose only
+        # the mixed-shape floor tested the reply's total, so a mostly-Chinese reply whose only
         # owner-script units were ONE borrowed token ("文件在 ok": three Han and one `ok`) passed both floors and
         # was never held. The decision is on the owner's own units: 0 or 1 -> the whole-reply floor, 2+ -> the
         # mixed floor. The table pins the verdict for each shape so a later edit cannot regroup the rule.
@@ -3550,7 +3550,7 @@ for line in sys.stdin:
         self.assertIsNone(language.drift('ok', ('Han',)), 'one unit cannot name a language, either way')
 
     def test_a_deleted_goal_does_not_leave_a_stale_language_cached(self):
-        # review P2: `owner` cached on COUNT(*) FROM goals, so deleting one goal and adding another kept the
+        # `owner` cached on COUNT(*) FROM goals, so deleting one goal and adding another kept the
         # count while the first-8 window changed, and the cached language outlived the goals that produced it
         # (`agent language` reads the window uncached and disagreed). The key is the window's own ids.
         from caminus.ember.resident import language
@@ -3581,7 +3581,7 @@ for line in sys.stdin:
             rt.mail.close(); rt.store.close()
 
     def test_a_nudge_is_not_forgotten_by_a_long_run_of_drifting_replies(self):
-        # review P2: the last nudged drift was found in a LIMIT 32 window of the newest drifts, so a goal that
+        # the last nudged drift was found in a LIMIT 32 window of the newest drifts, so a goal that
         # drifted 32 more times since its nudge lost it; `last` became None and `since` counted every assistant
         # turn of the goal, which fired the next nudge early. The log is asked for the last nudged seq instead.
         from caminus.ember.resident import language
@@ -3604,7 +3604,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_brace_in_the_language_setting_reaches_the_prompt_literally(self):
-        # review P2 (could not be reproduced): str.format substitutes the value and does not parse it again, so a
+        # (could not be reproduced): str.format substitutes the value and does not parse it again, so a
         # configured `{notakey}` is text in the prompt, not a KeyError on every turn. Pinned so a later second
         # formatting pass over the rendered prompt cannot reintroduce it silently.
         from caminus.ember.resident.prompt import render
@@ -3614,7 +3614,7 @@ for line in sys.stdin:
             self.assertIn('## SIM: predict',text,'the SIM section is still filled by the one format pass')
 
     def test_a_drift_on_the_reply_that_ends_the_goal_queues_no_nudge(self):
-        # review P2: `check` ran before the finish check, so a plain reply (no tool call) that ends the goal also
+        # `check` ran before the finish check, so a plain reply (no tool call) that ends the goal also
         # queued a nudge for a turn that never comes. The drift is still an event; `nudged` stays false.
         from caminus.ember.resident import language
         zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
@@ -3631,7 +3631,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_plain_reply_that_finishes_the_goal_queues_no_nudge_without_loop_gates(self):
-        # review P2 (a regression from the `_plain_dispatch` refactor): `follows` started True and was only
+        # (a regression from the `_plain_dispatch` refactor): `follows` started True and was only
         # overwritten inside the loop-gated branch. With the loop gates off a plain reply finishes the goal, so a
         # drifting one still queued a nudge, and the `_finish` on the same tick found an unconsumed inbox row and
         # deferred the completion to a turn that never comes. The drift is an event, `nudged` is false, and the
@@ -3655,7 +3655,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_loop_gated_plain_reply_is_nudged_because_a_turn_follows_it(self):
-        # review P2: `due=bool(reply.get('tool_calls'))` assumed a plain reply ends the goal. A goal whose loop
+        # `due=bool(reply.get('tool_calls'))` assumed a plain reply ends the goal. A goal whose loop
         # gates are on keeps running after one (`_plain_reply` nudges it back to work), so a drifting plain reply
         # left `nudged=False`: the nudge came one turn late and the cadence counted from the wrong turn. `due` now
         # follows `_plain_reply`'s own dispatch, and only a reply that really ends the goal is left unnudged.
@@ -3689,7 +3689,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_drifting_reply_that_schedules_is_not_nudged_awake(self):
-        # #390 Opus review P1-1: a drift nudge is an unconsumed inbox row, and `agenda.wake_due` wakes a parked
+        # a drift nudge is an unconsumed inbox row, and `agenda.wake_due` wakes a parked
         # goal on any such row (`early = ... inbox WHERE consumed=0`). A drifting reply that calls `schedule`
         # therefore woke the goal on its own nudge instead of parking it: `woke {early: true}` and a paid turn
         # where it had asked to sleep. `follows` withholds the nudge for that reply as it does for `finish`: the
@@ -3723,7 +3723,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_store_error_during_the_drift_check_loses_the_event_not_the_turn(self):
-        # review P2: check() ran three event queries and the insert with no guard, after the reply was already
+        # check ran three event queries and the insert with no guard, after the reply was already
         # recorded and before the inbox write, so a locked db or a schema drift raised out of runtime._tick and the
         # turn died mid-tool-call. owner() already treats sqlite3.Error as tolerable; check() now does too: the
         # event is lost for that turn and the next one detects the drift again, which beats a dead turn.
@@ -3738,7 +3738,7 @@ for line in sys.stdin:
         try:
             gid=real.enqueue('Open the pull request against ember-next.')
             rt.store=types.SimpleNamespace(db=types.SimpleNamespace(execute=boom),event=boom)
-            # a failed read or insert is still no exception, and since r18 it is no lost nudge either: the cadence
+            # a failed read or insert is still no exception, and it is no lost nudge either: the cadence
             # is unknowable, but the drift is real and the caller writes the inbox row itself
             self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'a locked store is still a nudge')
             rt.store=types.SimpleNamespace(db=real.db,event=boom)   # (the queries read, the insert is refused)
@@ -3754,14 +3754,14 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_store_error_during_the_drift_check_is_recorded_not_only_swallowed(self):
-        # review P2 (r6): the cadence query and the drift write sat in one `except sqlite3.Error: return ''`, so a
+        # the cadence query and the drift write sat in one `except sqlite3.Error: return ''`, so a
         # locked store lost the event with no trace and the per-brain drift rate -- the number this check is
         # measured by -- under-reported silently. The failure is now its own event, best effort: when the store is
         # what failed, the record fails the same way and is lost, and that is still no second exception.
-        # review P2 (r18): `return ''` also lost the NUDGE the turn was due for, and the retry path only comes
+        # `return ''` also lost the NUDGE the turn was due for, and the retry path only comes
         # back after another DRIFT_EVERY assistant turns. The cadence read is the thing that failed; the drift
         # itself was already measured, so a due turn gets the nudge anyway and the caller writes the inbox row in
-        # its own transaction. The event is still lost (no store), which is the r6 record's own best effort.
+        # its own transaction. The event is still lost (no store), which is the best effort a record can make.
         import sqlite3
         import types
         from caminus.ember.resident import language
@@ -3789,7 +3789,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_the_plain_dispatch_and_the_language_check_are_one_predicate(self):
-        # review P2 (r6): `_plain_continues` copied `_plain_reply`'s branches, so a later change to one could leave
+        # `_plain_continues` copied `_plain_reply`'s branches, so a later change to one could leave
         # the other saying a turn comes when none does -- and the nudge it queues would defer the `_finish` on the
         # same tick. They are one function now: `_plain_reply` dispatches on what `_plain_dispatch` returns. A copy
         # could not follow a patched dispatch; this asserts the single predicate by moving it.
@@ -3812,7 +3812,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_the_tick_takes_the_drift_nudge_from_the_plain_dispatch_not_from_its_own_copy(self):
-        # review P2 (r12): `_tick` decided `due` itself and `_plain_reply` decided again in prose of its own; a
+        # `_tick` decided `due` itself and `_plain_reply` decided again in prose of its own; a
         # branch added to one would leave the other saying a turn comes when none does, and the nudge queued for
         # that turn defers the `_finish` on the same tick. `_tick` now reads `turn` from `_plain_dispatch`, the
         # predicate `_plain_reply` dispatches on: this moves that predicate under `_tick` and asserts the nudge
@@ -3846,7 +3846,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_finish_call_on_a_drifting_reply_queues_no_nudge_that_would_defer_it(self):
-        # review P1 (r13): `follows` started True for every tool-call reply, but a reply that calls `finish`
+        # `follows` started True for every tool-call reply, but a reply that calls `finish`
         # ends the goal on this very tick, and `_finish` defers whenever an unconsumed inbox row waits: the
         # drift nudge written a few lines earlier would defer the completion it precedes by a paid turn (or
         # for good, if the daemon stops). The drift is still an event; only the nudge is withheld.
@@ -3879,10 +3879,10 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_language_setting_with_no_script_table_says_so_in_the_log_once(self):
-        # review P2 (r13): `--to` a name with no script table leaves the drift check switched off, and the CLI's
+        # `--to` a name with no script table leaves the drift check switched off, and the CLI's
         # `check: false` note was the only place that said so: a session started elsewhere had nothing in its log
         # to say why no drift was ever detected. One `language_setting_unchecked` event per process per name, not
-        # per turn. Since the r24 review, a name written in letters the census knows is read as its script, so the
+        # per turn. A name written in letters the census knows is read as its script, so the
         # branch is left for a name whose own letters are in no table at all (Runic here).
         name='\u16a0\u16a2\u16a6\u16a8\u16b1\u16b2'
         conf=json.loads((self.home/'config.json').read_text());conf['language']=name
@@ -3906,7 +3906,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_an_empty_language_setting_is_refused_instead_of_silently_ignored(self):
-        # review P2: `--to ''` is falsy, so it skipped both writes and printed a derived answer while an old
+        # `--to ''` is falsy, so it skipped both writes and printed a derived answer while an old
         # `language` key stayed in config.json, disagreeing with the display.
         self.cmd('language',['--to','Chinese'])
         for empty in ('','   '):
@@ -3914,14 +3914,14 @@ for line in sys.stdin:
             self.assertIn('--auto',out['error'],'the refusal names how to drop the setting')
             self.assertEqual(self.cmd('language',[])['language'],'Chinese','the setting is unchanged')
         self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Chinese')
-        # review P2 (r12): `--to '' --auto` is a contradiction about what the command is for, and it used to be
+        # `--to '' --auto` is a contradiction about what the command is for, and it used to be
         # answered with the blank-name error. Both flags together is the thing to say, whatever the name is.
         out=self.cmd('language',['--to','','--auto'],code=1)
         self.assertIn('not both',out['error'],'the two flags together are named, not the empty name')
         self.assertEqual(self.cmd('language',[])['language'],'Chinese','the setting is unchanged')
 
     def test_a_corrupt_config_is_an_error_the_owner_can_act_on_not_a_traceback(self):
-        # review P2: the `language` op read config.json unguarded. It writes the setting, so unlike `prompt` it
+        # the `language` op read config.json unguarded. It writes the setting, so unlike `prompt` it
         # must not fall back to the defaults (that would rewrite the file and lose the rest), and it must not
         # traceback: valid JSON of the wrong shape reached cfg['language'] as a TypeError.
         for text,why in (('not json{','not valid JSON'),('[]','not a JSON object'),('[1, 2]','not a JSON object')):
@@ -3935,7 +3935,7 @@ for line in sys.stdin:
         self.assertEqual(self.cmd('language',[])['language'],'English','a repaired config works again')
 
     def test_prompt_and_language_refuse_one_corrupt_config_the_same_way(self):
-        # review P2 (r14): `agent prompt` read config.json in its own try/except and fell back to the defaults on a
+        # `agent prompt` read config.json in its own try/except and fell back to the defaults on a
         # corrupt file, while `agent language` refused it. Two ops, one home, two answers about the language. Both
         # go through `cli._read_config` now: a corrupt or wrong-shape file is refused by both with the same message,
         # and only the no-config-yet case differs (prompt prints the defaults before `init`; language says to run it).
@@ -3954,7 +3954,7 @@ for line in sys.stdin:
                       'the writing op still says how to make one')
 
     def test_a_restart_derives_the_same_language_from_the_same_goals(self):
-        # review P2: a derived name must not live only on the running runtime. `derive` is a pure function of
+        # a derived name must not live only on the running runtime. `derive` is a pure function of
         # the goal window and the window is created order, so a turn, the CLI (`from_home`) and a restart all
         # land on the same name, or the prompt (a cached prefix) changes across a restart and every reply of
         # the session would be nudged. Pins the invariant a later `derive` change or a moved window keeps.
@@ -3977,7 +3977,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_language_set_after_the_derived_one_is_cached_still_wins(self):
-        # review P2 (called fragile, not a bug): `owner` checks config before the `_language_owner` cache and
+        # (called fragile, not a bug): `owner` checks config before the `_language_owner` cache and
         # returns early on a name, so a setting applied to the running runtime (`_follow_config`) outranks a
         # derivation cached on a previous turn. The risk is a later edit that moves the cache read above the
         # config read: the session would keep the derived language while `agent prompt` named the setting. This
@@ -4001,7 +4001,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_an_edited_goal_text_is_not_served_from_the_cache(self):
-        # review P2: the cache was keyed by goal ids alone, so an in-place edit of a goal's prompt kept its id and
+        # the cache was keyed by goal ids alone, so an in-place edit of a goal's prompt kept its id and
         # the session went on answering with the derivation of the text that was gone. No CLI path edits a prompt
         # in place today, so this pins the cache's premise rather than a live bug: the key is the ids AND their
         # texts, so the next call after an edit re-derives.
@@ -4022,7 +4022,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_the_language_op_uses_the_config_it_wrote_instead_of_reading_it_again(self):
-        # review P2: `agent language --to NAME` wrote config.json and then called `from_home(home)`, which read
+        # `agent language --to NAME` wrote config.json and then called `from_home(home)`, which read
         # the file again - a second writer in between would be reported as the name this op just set. The op now
         # passes the config it read and wrote; this pins that the argument is used and that omitting it still
         # reads the file, so `agent prompt` (which has no config in hand) keeps its behaviour.
@@ -4047,7 +4047,7 @@ for line in sys.stdin:
         self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Korean')
 
     def test_a_borrowed_term_is_not_a_language_drift_whatever_script_it_is_written_in(self):
-        # review P2 (r20): `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or
+        # `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or
         # Cyrillic name in each clause kept every one of those units, and enough clauses could nudge a correct
         # reply. The rule is about the clause, not the borrowed script: the clause's non-owner units are terms
         # when the owner's own script out-measures them together.
@@ -4065,7 +4065,7 @@ for line in sys.stdin:
                          ('Greek',1.0),'a reply really in Greek still drifts')
 
     def test_the_language_event_records_every_foreign_script_in_the_reply(self):
-        # review P2 (r22): the event's `script` is the largest foreign script while its `share` is the SUM of all
+        # the event's `script` is the largest foreign script while its `share` is the SUM of all
         # of them, so a reply split between two scripts was recorded as if the one named held the whole share
         # (probed: 9 Han + 5 Greek units of a Russian owner's reply named 'Han' at 0.933 when Han itself was
         # 0.600). The split rides beside them now, `script` stays the same max `drift` names, and the nudge names
@@ -4101,7 +4101,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_the_language_cadence_counts_the_reply_being_censused(self):
-        # review P2 (r20): the count of assistant events since the last nudge is only right because
+        # the count of assistant events since the last nudge is only right because
         # `store.model_reply` writes the reply's `assistant` event before `_tick` calls `check`. Hand-written
         # events would not show a later move of that write, so this drives `model_reply` itself: nudge at reply
         # N, then replies N+1 and N+2 are not due and N+3 is.
@@ -4123,8 +4123,8 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_foreign_phrase_that_an_english_language_reply_quotes_is_stripped(self):
-        # review P2 (r21): "Good point — 谢谢你不错不错不错." is 82 % Han by units and fires. No floor can separate
-        # it from a real switch, and neither remedy the review suggested binds on it: own=2 already reaches the
+        # "Good point — 谢谢你不错不错不错." is 82 % Han by units and fires. No floor can separate
+        # it from a real switch, and neither remedy that suggests itself binds on it: own=2 already reaches the
         # mixed branch (so "some minimum of the owner's units before the whole-reply rule" is what `own >= 2` is),
         # and other=9 clears WHOLE_MIN_UNITS by six either way. The separable part is that the phrase is a
         # citation, which `prose()` already strips in every quoted or code form; the bare shape stays counted as
@@ -4139,7 +4139,7 @@ for line in sys.stdin:
                               'a quoted phrase is a citation, not the reply switching (%s)' % why)
 
     def test_the_cli_reads_a_home_whose_path_holds_a_uri_metacharacter(self):
-        # review P2 (could not be reproduced): `from_home` builds a read-only URI from the store path, and
+        # (could not be reproduced): `from_home` builds a read-only URI from the store path, and
         # `urllib.parse.quote` escapes `?` and `#` by default, so a home `a?b#c` reads its goals rather than
         # silently losing them. Pinned because that percent-encoding is load-bearing: `quote(..., safe='/')` or
         # an unquoted path would break such a home quietly, and the CLI would name a different language than a
@@ -4167,18 +4167,18 @@ for line in sys.stdin:
             self.assertEqual(language.owner(rt)['name'],'Chinese',
                              'a named language is the session\'s, not the first eight goals\'')
             # every reader agrees after the later goals: the CLI (`from_home`) and a fresh runtime derive the
-            # same name the running turn reads (review P2: a sticky in-process pin said otherwise)
+            # same name the running turn reads(a sticky in-process pin said otherwise)
             self.assertEqual(language.from_home(self.home)['name'],'Chinese','the CLI agrees after later goals')
         finally:
             rt.mail.close();rt.store.close()
 
     def test_an_unlisted_language_names_its_census_and_which_off_case_it_got(self):
-        # `--to Esperanto` has no script table, but its own letters are Latin, so since r24 the check censuses
-        # Latin (the reviewer's safer shape) and the note says where that came from. Two shapes stay
+        # `--to Esperanto` has no script table, but its own letters are Latin, so the check censuses
+        # Latin (the safer shape) and the note says where that came from. Two shapes stay
         # `check: false`, and each says which it is: a name whose letters are in no script the census knows
-        # (Runic), and a name whose letters are split between known scripts with no majority (`ab 中国`, found
-        # by my own adversarial pass on `fa45f81`: the note used to claim its letters were in no known script).
-        # This example was `ab 中文` until #390 review P2 (r25) made `_known` split on every letter rather than
+        # (Runic), and a name whose letters are split between known scripts with no majority (`ab 中国`: the
+        # note used to claim its letters were in no known script).
+        # This example was `ab 中文` until made `_known` split on every letter rather than
         # `[a-z]`: `中文` IS a table word (`_SCRIPTS_FOR['中文']`), so the name now means Chinese -- which is what
         # the table is for -- and the split case needs a spelling whose words are in no table.
         out=self.cmd('language',['--to','Esperanto'])
@@ -4195,14 +4195,14 @@ for line in sys.stdin:
         self.assertIn('split between Han, Latin',out['note'],'the note names the scripts its letters are in')
         self.assertNotIn('in no script this census knows',out['note'],'its letters ARE in known scripts')
         # and a name whose non-Latin word IS in the table now resolves to it: `中文` is `_SCRIPTS_FOR['中文']`,
-        # which `[a-z]+` could never match (#390 review P2, r25: `_known('Français')`/`_known('Español')` read
-        # no word at all, and any accented or non-Latin word was invisible to the table)
+        # which the old `[a-z]+` split could never match (it read no word at all for an accented or non-Latin
+        # name, so any such word was invisible to the table).
         out=self.cmd('language',['--to','ab \u4e2d\u6587'])
         self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u6587',['Han'],True),
                          'a word of the table inside the name names the script')
 
     def test_reading_the_language_creates_no_store_and_no_home(self):
-        # review P2: `language` sat under `store=Store(home)`, so a typo'd `--home` was handed a directory and an
+        # `language` sat under `store=Store(home)`, so a typo'd `--home` was handed a directory and an
         # agent.sqlite3 as the side effect of reading a setting, and an initialized home whose store had been
         # moved got an empty one back. It reads through `language.from_home` (config, then the store mode=ro) like
         # `agent prompt`, so neither a read nor the write creates either file.
@@ -5120,7 +5120,7 @@ for line in sys.stdin:
         finally:rt.mail.close();rt.store.close()
 
     def test_a_free_goals_tool_call_reply_is_not_nudged_about_its_language(self):
-        # review P2 (r14): `check`'s docstring says a drift on a free-time goal is recorded and never nudged (the
+        # `check`'s docstring says a drift on a free-time goal is recorded and never nudged (the
         # goal is not graded and has no next graded turn), but `kind` was read inside `if plain:`, so `follows`
         # stayed True for a tool-call reply on a free goal and a nudge was queued anyway. `kind` is read for every
         # reply now. A work goal's tool-call reply is still nudged, which the next assertion pins.
@@ -9533,7 +9533,7 @@ for line in sys.stdin:
         finally:rt.mail.close();rt.store.close()
 
     def test_a_failed_model_call_does_not_count_a_plain_reply(self):
-        # review P2 (r15): `_plain_reply` records `plain_replies[gid]` from a dispatch the tick computed before
+        # `_plain_reply` records `plain_replies[gid]` from a dispatch the tick computed before
         # the call could fail. A retryable cut stores nothing and runs the tick again, so the reply that finally
         # arrives must be the first of its run, not the second: the pause after PLAIN_TEXT_LIMIT plain replies
         # must not be reached on retries. Pins the invariant; `_tick` recomputes the dispatch after the call,
@@ -10166,7 +10166,7 @@ for line in sys.stdin:
         self.cmd('unsend',['missing-goal'],code=1)
 
     def test_the_language_default_names_no_language_and_a_derived_one_is_named(self):
-        # #390 review P1-2: `derive` refuses Latin script (English, Spanish and French share it), so the fallback
+        # `derive` refuses Latin script (English, Spanish and French share it), so the fallback
         # name English is a label and nothing more; naming it in the prompt told a Spanish owner who never ran
         # `--to` to write in a language that is not theirs. A language the owner's own goals do establish is
         # still written as one, which is the other half of the rule.
@@ -10178,7 +10178,7 @@ for line in sys.stdin:
         self.assertIn('in Chinese',text)
 
     def test_unsend_and_the_interrupt_hold_skip_the_harness_note_by_its_source(self):
-        # #390 review P2-a: the language nudge is a harness note with no leading `[`, so up-arrow withdrew it as
+        # the language nudge is a harness note with no leading `[`, so up-arrow withdrew it as
         # if the human had written it, and a held goal lifted its hold on it. Both read `inbox.source` now, and
         # the `[` rule stays for a note written before the column existed.
         gid=self.cmd('send',['goal'])['id']
@@ -10201,7 +10201,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_peers_message_is_neither_the_humans_words_nor_the_harnesss_note(self):
-        # #390 review P2 (rev-muse at c758faa): mail.receive filed a peer's message with no `source`, so it read as
+        # mail.receive filed a peer's message with no `source`, so it read as
         # the human at every `!= 'harness'` test: up-arrow withdrew it as if the owner typed it, it lifted an
         # interrupted goal's hold, and as an "answer" it reset the plain-text pause. One predicate now
         # (`store.from_human`, and `store.HUMAN_ROWS` for the two queries), and mail.py files `source='peer'`.
@@ -10236,7 +10236,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_a_compaction_restates_a_harness_note_as_the_harness_and_the_human_as_themselves(self):
-        # #390 review P2-b: the drift nudge is filed as a steer too, so `_restate_goal` restated it under "steers
+        # the drift nudge is filed as a steer too, so `_restate_goal` restated it under "steers
         # and nudges" as words the human had said. Each steer carries its source now: the harness's notes get
         # their own labelled section, and the human's words are given the budget first.
         rt=Runtime(self.home)
@@ -10258,7 +10258,7 @@ for line in sys.stdin:
             rt.mail.close();rt.store.close()
 
     def test_an_old_database_migrates_under_the_write_lock(self):
-        # #390 review P2-c: `table_info` then `ALTER` is a check-then-act; two openers of the same old database
+        # `table_info` then `ALTER` is a check-then-act; two openers of the same old database
         # both saw the column missing and the loser raised `duplicate column name` out of `Store.__init__`. The
         # migration runs under BEGIN IMMEDIATE now, so openers serialize and every one of them finds the work done.
         import sqlite3
@@ -10296,7 +10296,7 @@ for line in sys.stdin:
             self.assertTrue({'kind','source'}<=cols,'the columns the migration adds are there')
 
     def test_a_store_opened_while_another_holds_the_write_lock_waits_for_it(self):
-        # #390 review P2-c, the second half: `BEGIN IMMEDIATE` around the migration serializes the ALTERs, and
+        # the second half: `BEGIN IMMEDIATE` around the migration serializes the ALTERs, and
         # `busy_timeout` first lets the CREATEs wait — but `PRAGMA journal_mode=WAL` does NOT run SQLite's busy
         # handler: a journal-mode change fails at once with `database is locked` while any other connection
         # holds the file, whatever the timeout is (probed: raises immediately under a held `BEGIN IMMEDIATE`,

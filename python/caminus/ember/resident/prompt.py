@@ -240,14 +240,14 @@ def render(home, sim=True, *, language, source):
 
     `language` and `source` are required, with no default: a default let any caller that forgot it render a
     prompt that disagrees with the session's setting (a later `run`/`pages` entry point, say), and the prompt is
-    cached from the first token, so the disagreement would outlive the turn that made it (#390 review P2). The
+    cached from the first token, so the disagreement would outlive the turn that made it. The
     two callers (`Runtime.system`, `agent prompt`) both resolve them (`language.owner`, `language.from_home`),
     whose dict is this function's two arguments.
 
     `source == 'default'` names nothing: `derive` refuses to name a language from Latin script because English,
     Spanish and German share it, and the fallback name is English only as a label. Writing "Your human works in
     English" there told every Spanish or French owner who never ran `--to` to write in a language that is not
-    theirs (#390 review P1-2), so the section describes the language instead of naming one. A configured or
+    theirs, so the section describes the language instead of naming one. A configured or
     derived name (`'config'`, `'your goals'`) is the owner's own and is written as such.
     """
     from .browser import available
