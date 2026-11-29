@@ -9321,7 +9321,10 @@ for line in sys.stdin:
         rt=Runtime(self.home)
         try:
             gid=rt.store.enqueue('Judge me.');rt.store.update(gid,done_check='x',state='working')
-            rt.store.event('judged',dict(verdict='unmet',reason='the old episode'),gid)
+            # a verdict a `judged` event really carries: `unmet` is not one of them, so an old episode judged
+            # `unmet` would be dropped by the stored-verdict bound whether or not the seq bound worked (#383
+            # review, re-review P2)
+            rt.store.event('judged',dict(verdict='not_yet',reason='the old episode'),gid)
             rt.store.event('finished',dict(summary='first episode'),gid)
             with rt.store.transaction():   # what send --continue writes on a finished goal
                 rt.store.update(gid,state='working',summary='',error='',deadline=None,step_limit=None)
