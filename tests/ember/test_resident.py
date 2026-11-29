@@ -5608,6 +5608,25 @@ for line in sys.stdin:
             self.assertFalse(rt._emergency_stop(),'only the bridge stop counts: a file in the agent home it could delete')
         finally:rt.mail.close();rt.store.close()
 
+    def test_the_emergency_stop_pauses_a_parent_parked_on_its_children(self):
+        # #384 review P3: _emergency_stop paused queued/working/waiting_model goals but not a parent parked on its
+        # children, while /pause did. The parked parent survived stop-all, and lifting the stop let settle() close
+        # its stopped children and wake it, so it resumed and spent on its own, against the docstring's promise.
+        rt=Runtime(self.home)
+        try:
+            parked=rt.store.enqueue('A parent waiting on a child.')
+            rt.store.update(parked,state='waiting_children')
+            self.bridge.mkdir(parents=True,exist_ok=True)
+            (self.bridge/'STOP').write_text('the owner is debugging the GPUs\n')
+            self.assertTrue(rt._emergency_stop())
+            g=rt.store.goal(parked)
+            self.assertEqual(g['state'],'paused','a parked parent is paused like any other active goal')
+            self.assertIn('emergency stop',g['error'])
+            (self.bridge/'STOP').unlink()
+            self.assertFalse(rt._emergency_stop())
+            self.assertEqual(rt.store.goal(parked)['state'],'paused','lifting the stop resumes nothing')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_emergency_stop_ends_running_terminal_commands(self):
         rt=Runtime(self.home)
         try:

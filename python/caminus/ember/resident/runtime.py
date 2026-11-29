@@ -2610,7 +2610,8 @@ class Runtime:
             self._stopped = False
             return False
         rows = [r['id'] for r in self.store.db.execute(
-            "SELECT id FROM goals WHERE state IN ('queued','working','waiting_model')")]
+            "SELECT id FROM goals WHERE state IN ('queued','working','waiting_model','waiting_user','waiting_root',"
+            "'waiting_children')")]
         with self.store.transaction():
             for gid in rows:
                 self.store.update(gid, state='paused', error='emergency stop: ' + reason)
