@@ -76,12 +76,29 @@ def cmd_run(a):
     # `propose` sets `lock_held`: it already holds the lock and a second flock on a second open file
     # description of the same file would deadlock this command against itself. `folder_lock` keeps the fd
     # referenced for the whole run: closing it would drop the lock the moment the check passed.
+    mine = getattr(a, 'lock_held', False)          # this command *is* the folder's `propose`
+    claimed = proposal_mod.is_folder_identity(out / 'arms.json')
     folder_lock = None
-    if not getattr(a, 'lock_held', False) and proposal_mod.is_folder_identity(out / 'arms.json'):
+    if not mine and claimed:
         folder_lock, busy = proposal_mod.claim_lock(out / 'arms.json', 'run')
         if busy:
             raise SystemExit(busy)
     out.mkdir(parents=True, exist_ok=True)
+    # `propose` enforces the plan at the claim, but a hand-started `run` only took the lock: `propose` prints its own
+    # `lab.py run --arms ... --out ...` as the resume path for an errored arm, and a suite edited in place (a check
+    # made to always fail, a fixture rewritten) keeps its name and every task key while `suite_sha` moves. `run` then
+    # skips the ids the folder already holds and writes rows this experiment never chose, and the record closes on
+    # them under the digest it claimed. Compare what this run would measure with what the folder recorded, the same
+    # comparison `propose` makes, before anything runs (Codex P1, #498). Not for `propose` itself: it built the
+    # identity it just claimed, and its plan fields come from the same namespace this one reads.
+    if not mine and claimed:
+        want = proposal_mod.arms_spec(arms, proposal_mod.run_plan(
+            suite, bs, a.repeats, [k for k in (a.only or '').split(',') if k],
+            proposal_mod.approvals_granted(a)))
+        drift = proposal_mod.recorded_drift(proposal_mod.folder_spec(out / 'arms.json', 'read back'), want)
+        if drift:
+            raise SystemExit(f'{out} holds a different experiment ({drift}): use a fresh --out (a shared folder '
+                             f'would reuse the other experiment\'s rows by id)')
     host = hosts_mod.make(host_kind, out, runner.REPO)
     only = [k for k in (a.only or '').split(',') if k] or None
     runs = runner.plan(suite, bs, arms, a.repeats, only)
@@ -133,7 +150,13 @@ def cmd_run(a):
             b.stop()
     rows = [r for r in report_mod.load(out) if r['id'] in {x['id'] for x in runs}]
     print(report_mod.table(rows))
-    return 0 if rows and all(r.get('state') != 'error' for r in rows) else 1
+    # An error whose counterpart arm finished the same task, brain and repeat is that arm's measured result, and
+    # `report.compare` counts it as a failed run. Returning 1 for it made `propose` stop at 'a run ended in error'
+    # before it ever reached the verdict, and the advertised resume then printed `0 to do` and failed again: the
+    # record never closed (#498 review, Codex P1). Only an error every arm shares is the transport's (an SSH drop,
+    # an upload failure), and that one is still a reason to stop.
+    transport = [i for i, counted in report_mod.counted_errors(rows).items() if not counted]
+    return 0 if rows and not transport else 1
 
 
 def cmd_report(a):

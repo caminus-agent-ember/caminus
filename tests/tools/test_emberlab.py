@@ -1324,6 +1324,73 @@ p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read'
 check(p.returncode == 0 and (locked_folder / 'results.jsonl').exists(),
       f'propose: the same `run` goes through once the lock is closed ({p.returncode}; '
       f'{(p.stderr + p.stdout)[-300:]})')
+# `propose` enforced its folder's plan at the claim, but a hand-started `run` took only the lock: `propose` prints
+# its own `lab.py run --arms ... --out ...` as resume, and a suite edited in place keeps its name and task keys while
+# the bytes move. The run skipped the ids the folder held and wrote rows under the digest it never measured, and the
+# record then closed on them (#498 review, Codex P1). `run` compares its own plan with the folder's before it runs.
+import shlex  # noqa: E402
+import brains as brains_mod  # noqa: E402
+edited = S / 'suite-edited'
+shutil.copytree(ROOT / 'benchmarks/ember/suites/basic', edited)
+_sj = json.loads((edited / 'suite.json').read_text())
+for _t in _sj['tasks']:
+    if _t['key'] == 'read':
+        _t['check'] = 'python3 -c "import sys; sys.exit(1)"'
+(edited / 'suite.json').write_text(json.dumps(_sj, indent=1))
+planned = S / 'run-plan'
+planned.mkdir(parents=True, exist_ok=True)
+plan_arms = [runner.Arm('base', ROOT)]
+plan_spec = proposal.arms_spec(plan_arms, proposal.run_plan(runner.load_suite('basic'),
+                                                           [brains_mod.parse('scripted:solve')], 1, ['read'], None))
+why_plan = proposal.claim_folder(planned / 'arms.json', plan_spec)
+p = lab('run', '--suite', str(edited), '--brain', 'scripted:solve', '--only', 'read',
+        '--arms', str(planned / 'arms.json'), '--out', str(planned), '--rerun')
+check(why_plan == '' and p.returncode != 0 and 'holds a different experiment' in (p.stderr + p.stdout)
+      and 'plan: suite_sha' in (p.stderr + p.stdout) and not (planned / 'results.jsonl').exists(),
+      f'run: a resume measuring a suite the folder never claimed is refused, and writes no rows '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read',
+        '--arms', str(planned / 'arms.json'), '--out', str(planned))
+check(p.returncode == 0 and len(report.load(planned)) == 1,
+      f'run: the same folder resumed with the suite it claimed still runs ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+# `report.compare` counts an error whose counterpart arm finished the same task as that arm's failed run, but `run`
+# returned 1 for any error, so `propose` stopped at 'a run ended in error' before the verdict and the resume then
+# printed `0 to do` and failed again: the record could never close (#498 review, Codex P1). Only an error every arm
+# shares is the transport's.
+counted = S / 'run-counted'
+two_arms = S / 'two-arms.json'
+two_arms.write_text(json.dumps({'base': {}, 'arm': {'config': {'max_tokens': 2048}}}))
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(two_arms),
+        '--only', 'read', '--out', str(counted))
+_rows = [json.loads(x) for x in (counted / 'results.jsonl').read_text().splitlines()]
+
+
+def _set_state(state, which):
+    rows = [dict(r, state=state, error='arm outage') if r['arm'] == which else r
+            for r in _rows]
+    (counted / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+
+_set_state('error', 'arm')
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(two_arms),
+        '--only', 'read', '--out', str(counted))
+check(p.returncode == 0 and '0 to do' in p.stdout,
+      f'run: an error whose counterpart arm finished is counted, not a reason to stop ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+# the resume `propose` prints must be a command `run` accepts: it named only the suite, the arms and the out, so a
+# run typed from it was refused for the brains, repeats and tasks it left out (#498 review, Codex P1)
+pr_resume = S / 'propose-resume'
+r_res = sim_record(ph, status='proposed')
+p = lab('propose', '--sim-home', str(ph), '--record', r_res['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--only', 'read', '--repeats', '2', '--out', str(pr_resume))
+_tail = [ln for ln in p.stdout.splitlines() if ln.startswith('lab.py run ')]
+p2 = lab(*shlex.split(_tail[-1])[1:]) if _tail else None
+check(p.returncode == 0 and len(_tail) == 1 and p2 is not None and p2.returncode == 0
+      and '0 to do' in p2.stdout,
+      f'propose: the resume line it prints is a `run` command the folder accepts ({p.returncode}; '
+      f'{(_tail[-1] if _tail else "")!r}; {getattr(p2, "returncode", None)}; '
+      f'{(getattr(p2, "stderr", "") + getattr(p2, "stdout", ""))[-200:]})')
 # an `openai:URL` brain with no #MODEL is asked for the model it lists before any identity is built: its label used to
 # be `?@URL`, so a model swapped between an errored run and its rerun passed arms_mismatch and the folder never named
 # the model that answered (#385 review P2). The same resolve runs for `run` and `propose` (brains.resolve_all).

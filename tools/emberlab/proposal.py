@@ -274,6 +274,18 @@ def arms_spec(arms, plan=None):
                 plan=None if plan is None else {k: plan.get(k) for k in PLAN_KEYS})
 
 
+def run_plan(suite, brains, repeats, only, approvals):
+    """The plan half of a folder's identity, read from the run's own arguments.
+
+    `cmd_propose` and `cmd_run` both build it here: the suite's name and content digest, the brains' labels, the task
+    keys, the repeats and the approval flags. `run` compares its own with the folder's before it runs, so a hand-started
+    resume cannot measure a suite the folder never claimed, and the two commands cannot disagree about which fields
+    identify a plan (#498 review, Codex P1).
+    """
+    return dict(suite=suite['name'], suite_sha=runner.suite_sha(suite),
+                brains=sorted(b.label() for b in brains), only=sorted(only), repeats=repeats, approvals=approvals)
+
+
 def _is_spec(v):
     """Whether `v` is the shape `arms_spec` writes: `{"arms": {name: {...}}, "plan": {...}}`, or `null` plan.
 
@@ -305,8 +317,8 @@ def folder_spec(arms_file, reading='read'):
     return value
 
 
-def arms_mismatch(prior, spec):
-    """Why the runs already in a folder are not this experiment's, or '' when they are.
+def arm_drift(prior, spec):
+    """Why the arms already in a folder are not this run's, or '' when they are.
 
     Both sides are an `arms_spec`: `{"arms": {...}, "plan": {...}}`, which `claim_folder` has already checked the
     folder's file for. `config` and `env` differ by digest, never by value: `--env` carries a relay key or a home
@@ -325,11 +337,41 @@ def arms_mismatch(prior, spec):
                 return (f'arm {name}: {k} was {runner.digest(was or {})[:12]}, this run is '
                         f'{runner.digest(now or {})[:12]}')
             return f'arm {name}: {k} was {was!r}, this run is {now!r}'
+    return ''
+
+
+def _plan_drift(prior, spec, keys):
     pp, sp = prior['plan'] or {}, spec['plan'] or {}
-    for k in PLAN_KEYS:
+    for k in keys:
         if pp.get(k) != sp.get(k):
             return f'plan: {k} was {pp.get(k)!r}, this run is {sp.get(k)!r}'
     return ''
+
+
+def arms_mismatch(prior, spec):
+    """Why the runs already in a folder are not this experiment's, or '' when they are.
+
+    Every plan key must match: `claim_folder` asks this of a command claiming a folder, which writes the whole plan
+    itself, so a differing key is always a different experiment.
+    """
+    return arm_drift(prior, spec) or _plan_drift(prior, spec, PLAN_KEYS)
+
+
+def recorded_drift(prior, spec):
+    """Why a hand-started `run` is not the experiment a folder recorded, or '' when it is.
+
+    `run` compares before it runs (Codex P1, #498): a suite edited in place keeps its name and task keys while the
+    digest moves, and the run would then write rows the folder never chose. A plan key whose recorded value is `None`
+    was not recorded, so it cannot disagree: a folder `propose` claimed records every key, and a hand-made arms.json
+    that names only a suite and a task set stays resumable by a run that agrees with those two (it was before this
+    check). The one exception is `approvals`, whose recorded `None` is a fact ("no flag was granted"): a run that
+    grants one is a different experiment and is refused.
+    """
+    pp, sp = prior['plan'] or {}, spec['plan'] or {}
+    keys = [k for k in PLAN_KEYS if pp.get(k) is not None]
+    if 'approvals' not in keys and sp.get('approvals') is not None:
+        keys.append('approvals')
+    return arm_drift(prior, spec) or _plan_drift(prior, spec, keys)
 
 
 ARM_CONTENT = ('config', 'env')
@@ -1040,9 +1082,7 @@ def cmd_propose(a, run, run_defaults=None):
     # the folder holds one experiment: the arms AND the plan that reads their rows (suite, brains, tasks, repeats),
     # and the first of two concurrent commands to create arms.json owns it (a run id is task.brain.arm.rN, so a
     # shared folder would reuse the other experiment's rows by id)
-    spec = arms_spec(arms, dict(suite=suite['name'], suite_sha=suite_digest,
-                                brains=sorted(b.label() for b in brains), only=sorted(only),
-                                repeats=a.repeats, approvals=approvals))
+    spec = arms_spec(arms, run_plan(suite, brains, a.repeats, only, approvals))
     why = claim_folder(arms_file, spec)
     if why:
         raise SystemExit(f'{out} holds a different experiment ({why}): use a fresh --out (a shared folder '
@@ -1067,7 +1107,15 @@ def cmd_propose(a, run, run_defaults=None):
         # identity, and a reader of the folder should not have to reconstruct the human-facing text (#385 review P2).
         # Written after the claim, so two concurrent commands over one folder cannot race for it.
         (out / 'plan.md').write_text(plan_text)
-        print(f'lab.py run --suite {a.suite} --arms {arms_file} --out {out}', flush=True)
+        # the resume the owner is told to type is a command `run` will accept: `run` compares its own plan with the
+        # folder's (recorded_drift), so a line that named only the suite, the arms and the out would be refused for
+        # the brains, repeats and tasks it left out (#498 review, Codex P1)
+        resume = (f'lab.py run --suite {a.suite} --arms {arms_file} --out {out}'
+                  + ''.join(f' --brain {b.label()}' for b in brains)
+                  + (f' --repeats {a.repeats}' if a.repeats != 1 else '')
+                  + (f' --only {a.only}' if a.only else '')
+                  + ''.join(f' {f}' for f in approvals or ()))
+        print(resume, flush=True)
         # the run namespace starts from `lab.py run`'s own parser defaults (lab.run_defaults) instead of a hand-built
         # field list: a flag added to `run` is then present here at its default, and a flag that had to be copied by
         # hand cannot be missed per flag (#385 review P2). The import is late because lab imports this module.
