@@ -3641,6 +3641,38 @@ for line in sys.stdin:
                              'running')
         finally:rt.mail.close();rt.store.close()
 
+    def test_the_total_budget_refusal_says_it_is_for_the_goals_life_not_per_child(self):
+        # rev-muse P2 on #382: `delegate_total_usd` sums over all of a parent's children, closed rows included, so a
+        # long-lived parent gets $2.00 for its whole life and later calls are refused with no replenishment. That is
+        # deliberate, but the old refusal ("nothing is left to give another child") read as a per-call limit this
+        # call had just spent, and the tool schema said nothing at all. Both now say "for this goal in total, not per
+        # child", and the refusal names how many children already drew on it.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            rt.config['delegate_total_usd']=1.0
+            parent=rt.store.enqueue('p')
+            for spent in (.6,.6):
+                child=rt.store._enqueue('c',kind='delegate')
+                rt.store.delegate_add(child,parent,'','','worker',.5)
+                rt.store.delegate_spend(child,spent,0.0)
+                rt.store.delegate_done(child,'completed',dict(outcome='completed'))
+            with self.assertRaises(ValueError) as caught:
+                delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=dict(task='t',done='d',role='worker',cap_usd=.5,max_steps=4,
+                                             max_seconds=60,model=rt.model,who={}))
+            msg=str(caught.exception)
+            self.assertIn('for this goal in total, not per child',msg,
+                          'the refusal says the budget is goal-lifetime: %r'%msg)
+            self.assertIn('2 child(ren) have already drawn on it',msg,
+                          'and how many children drew on it: %r'%msg)
+            # the tool text the model reads says the same thing, since a per-call schema cannot show it
+            text=[t['function'] for t in rt.tools if t['function']['name']=='delegate'][0]
+            self.assertIn('for the whole life of this goal, not per child',
+                          text.get('description','')+' '+text.get('parameters',{}).get('description',''),
+                          'the tool description names the goal-lifetime budget')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_delegate_switch_off_removes_and_refuses_the_tool(self):
         # config `delegate: false` is the off switch: the prompt hid its section while the tool stayed in the
         # list, so a spending call was still reachable (#382 review, Opus 5.5 P1-2).

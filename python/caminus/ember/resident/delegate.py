@@ -22,6 +22,13 @@ from inside another goal:
 - a budget for all of a parent's children together: config `delegate_total_usd` (2.00 by default) caps the sum of
   every child row's spend and allowance - closed rows included - so a parent that delegates again and again cannot
   spend without bound one small child at a time (#382 review);
+
+- that budget is the **goal's lifetime**, not one per call: it is never replenished by a child finishing, so a
+  long-lived parent that delegates often runs it down once and then every further call is refused with no way back
+  except a raised `delegate_total_usd`. That is deliberate (a per-call budget would be `delegate_usd` and would
+  bound nothing across calls), but it is the one property a caller cannot see from the per-call tool schema, so the
+  refusal and the tool text say it in those words: *"for this goal in total, not per child"*, with how many
+  children have already drawn on it (#382 review, rev-muse P2);
 - a short structured report back: outcome (completed / capped / failed / incomplete), summary, what it
   verified, what it skipped, steps, spend, allowance and its cap. `capped` covers all three limits: the dollar
   cap, the step limit and the time limit each end a child the same way, and each writes one `delegate_capped`
@@ -394,18 +401,21 @@ def start(rt, parent, args, prepared=None):
                          'reports arrive first; do the rest yourself, or delegate again once one finishes' % limit)
     budget = _money(rt, 'delegate_total_usd')
     spent = total(rt, parent)
+    drawn = rt.store.db.execute('SELECT count(*) FROM delegates WHERE parent=?', (parent,)).fetchone()[0]
+    # say what the caller cannot see from the per-call schema: the budget is the goal's lifetime, and how many
+    # children have already drawn on it. A sentence that only says "nothing is left to give another child" reads as
+    # a per-call limit that was spent by this call (#382 review, rev-muse P2).
+    refuse = ('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: that budget is for this '
+              'goal in total, not per child, and %d child(ren) have already drawn on it. Nothing is left to give '
+              'another child: raise delegate_total_usd, or do the rest yourself') % (spent, budget, drawn)
     if spent >= budget:
-        raise ValueError('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: nothing is '
-                         'left to give another child. Raise delegate_total_usd, or do the rest yourself'
-                         % (spent, budget))
+        raise ValueError(refuse)
     # the total caps the sum, so the child's cap is also what is left of it: with $1.99 of $2.00 spent a new $0.50
     # child could reach about twice the budget (#382 review, P1)
     asked = p['cap_usd']
     cap = min(asked, round(budget - spent, 6))
     if cap <= 0:
-        raise ValueError('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: nothing is '
-                         'left to give another child. Raise delegate_total_usd, or do the rest yourself'
-                         % (spent, budget))
+        raise ValueError(refuse)
     p['cap_usd'] = cap
     child = rt.store._enqueue(CHILD_PROMPT.format(parent=parent[:8], task=p['task'], done=p['done']),
                               max_steps=p['max_steps'], max_seconds=p['max_seconds'], kind='delegate')
