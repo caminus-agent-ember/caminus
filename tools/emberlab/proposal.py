@@ -240,6 +240,23 @@ def arms_from_proposal(prop, base_checkout=None, arm_checkout=None):
 ARM_KEYS = ('checkout', 'commit', 'dirty', 'tree_sha', 'config', 'env')
 PLAN_KEYS = ('suite', 'suite_sha', 'brains', 'only', 'repeats', 'approvals')
 APPROVAL_FLAGS = ('--approve-paid', '--unsafe-local')
+# The subset of APPROVAL_FLAGS that `lab.py run`'s own parser carries (`add_run_args`). `--approve-paid` unlocks
+# `propose`, which runs first and holds the folder; a folder it claimed is already approved, so `run` has no such
+# flag and needs none. A resume line or a plan comparison that named it was a command `run` rejects with
+# `unrecognized arguments`, and a paid folder could then never be resumed (#498, my own read of the P1 fix; a
+# harness check pins this tuple against `run`'s parser so a flag added there without a line here fails the suite).
+RUN_APPROVALS = ('--unsafe-local',)
+
+
+def run_approvals(flags):
+    """The approval flags a `run` command can carry: the ones its own parser has.
+
+    A folder `propose` claimed records every flag it was given, `--approve-paid` included, but `run` has no such
+    flag: a resume that named it, or a comparison that expected it, refused every paid folder with
+    `unrecognized arguments` or `plan: approvals was ...` (#498, my own read of the P1 fix).
+    """
+    got = [f for f in flags or () if f in RUN_APPROVALS]
+    return got or None
 
 
 def approvals_granted(a):
@@ -368,6 +385,10 @@ def recorded_drift(prior, spec):
     grants one is a different experiment and is refused.
     """
     pp, sp = prior['plan'] or {}, spec['plan'] or {}
+    # `approvals` is compared as `run` can carry it: a folder `propose` claimed with `--approve-paid` records it, but
+    # `run` has no such flag, and comparing the raw lists refused every paid folder (#498, my own read of the P1 fix)
+    pp, sp = dict(pp, approvals=run_approvals(pp.get('approvals'))), \
+        dict(sp, approvals=run_approvals(sp.get('approvals')))
     keys = [k for k in PLAN_KEYS if pp.get(k) is not None]
     if 'approvals' not in keys and sp.get('approvals') is not None:
         keys.append('approvals')
@@ -1114,7 +1135,7 @@ def cmd_propose(a, run, run_defaults=None):
                   + ''.join(f' --brain {b.label()}' for b in brains)
                   + (f' --repeats {a.repeats}' if a.repeats != 1 else '')
                   + (f' --only {a.only}' if a.only else '')
-                  + ''.join(f' {f}' for f in approvals or ()))
+                  + ''.join(f' {f}' for f in run_approvals(approvals) or ()))
         print(resume, flush=True)
         # the run namespace starts from `lab.py run`'s own parser defaults (lab.run_defaults) instead of a hand-built
         # field list: a flag added to `run` is then present here at its default, and a flag that had to be copied by

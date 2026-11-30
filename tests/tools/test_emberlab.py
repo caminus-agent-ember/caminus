@@ -1391,6 +1391,38 @@ check(p.returncode == 0 and len(_tail) == 1 and p2 is not None and p2.returncode
       f'propose: the resume line it prints is a `run` command the folder accepts ({p.returncode}; '
       f'{(_tail[-1] if _tail else "")!r}; {getattr(p2, "returncode", None)}; '
       f'{(getattr(p2, "stderr", "") + getattr(p2, "stdout", ""))[-200:]})')
+# `propose` records the approval flags it was given, `--approve-paid` included, but `run`'s own parser has no such
+# flag: the resume line and `recorded_drift` then named a flag `run` rejects (`unrecognized arguments`), so a paid
+# folder could never be resumed (#498, my own read of the P1 fix). `approvals` is compared and printed as `run` can
+# carry it, while `--unsafe-local`, which `run` does have, is still part of the identity.
+paid_folder = S / 'paid-folder'
+paid_folder.mkdir(parents=True, exist_ok=True)
+paid_spec = proposal.arms_spec([runner.Arm('base', ROOT)], proposal.run_plan(
+    runner.load_suite('basic'), [brains_mod.parse('scripted:solve')], 1, ['read'], ['--approve-paid']))
+_why = proposal.claim_folder(paid_folder / 'arms.json', paid_spec)
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read',
+        '--arms', str(paid_folder / 'arms.json'), '--out', str(paid_folder))
+check(_why == '' and p.returncode == 0 and len(report.load(paid_folder)) == 1,
+      f'run: a folder `propose` claimed with --approve-paid is resumable with no flag ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+unsafe_folder = S / 'unsafe-folder'
+unsafe_folder.mkdir(parents=True, exist_ok=True)
+unsafe_spec = proposal.arms_spec([runner.Arm('base', ROOT)], proposal.run_plan(
+    runner.load_suite('basic'), [brains_mod.parse('scripted:solve')], 1, ['read'], ['--unsafe-local']))
+_why = proposal.claim_folder(unsafe_folder / 'arms.json', unsafe_spec)
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read',
+        '--arms', str(unsafe_folder / 'arms.json'), '--out', str(unsafe_folder))
+check(_why == '' and p.returncode != 0 and 'holds a different experiment' in (p.stderr + p.stdout)
+      and 'approvals' in (p.stderr + p.stdout),
+      f'run: --unsafe-local the folder recorded is still part of the identity, so a run without it is refused '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+# every flag the resume may print must be one `run`'s parser accepts: a flag added to `APPROVAL_FLAGS` alone would
+# print a resume `run` rejects, the defect just above in its general form
+_accepted = {a_ for a_ in lab_mod.add_run_args(argparse.ArgumentParser(add_help=False), required=False)._actions
+             for a_ in a_.option_strings}
+check(set(proposal.RUN_APPROVALS) <= _accepted and '--approve-paid' not in _accepted,
+      f'run: every flag a resume may print is in `run`\'s parser, and the propose-only one is not '
+      f'(RUN_APPROVALS={proposal.RUN_APPROVALS})')
 # an `openai:URL` brain with no #MODEL is asked for the model it lists before any identity is built: its label used to
 # be `?@URL`, so a model swapped between an errored run and its rerun passed arms_mismatch and the folder never named
 # the model that answered (#385 review P2). The same resolve runs for `run` and `propose` (brains.resolve_all).
