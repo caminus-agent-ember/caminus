@@ -31,6 +31,11 @@ from caminus.ember import bridge as human_bridge
 ap=argparse.ArgumentParser();ap.add_argument('--scratch',required=True);ap.add_argument('-k',action='append',default=[],metavar='PATTERN');A=ap.parse_args()
 S=Path(A.scratch).resolve();S.mkdir(parents=True,exist_ok=True)
 BOOT="import sys;sys.path.insert(0,sys.argv[1]);from caminus.__main__ import main;sys.argv=sys.argv[1:];sys.exit(main())"
+# A `default` language names no language in the prompt or the drift nudge: `derive` refuses
+# Latin script (English, Spanish and French share it), so the fallback name English is only a label, and
+# "Your human works in English" told a Spanish owner who never ran `--to` to write in a language that is not
+# theirs. Both describe the language instead; a `config` or a derived name is still written as such.
+REPLY_LANGUAGE="the language your human writes their goals in"
 
 
 PAGE=('<!doctype html><title>Fixture</title><h1>Welcome</h1><p>Read <a href="/about.html">About us</a>.</p>'
@@ -507,6 +512,96 @@ class Resident(unittest.TestCase):
         self.assertEqual(len(pauses),1)
         self.assertEqual(pauses[0]['data']['replies'],3)
         self.assertNotIn('finished',[e['kind'] for e in events])
+
+    def test_a_drifting_plain_reply_still_pauses_the_goal_after_three(self):
+        # the language nudge is a note the runtime writes to the inbox, not the human speaking.
+        # `_answering` read the `steers_applied` batch it arrived in as their answer, and `_plain_reply`'s `asked`
+        # branch popped the streak and queued "carry on"; with DRIFT_EVERY == PLAIN_TEXT_LIMIT == 3 the pause
+        # never fired (twelve plain replies in a row stayed `working`). A drifting reply is still a
+        # plain reply: three in a row pause the goal, whatever notes the runtime queued along the way.
+        self.gates_on()
+        chinese=('\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002')
+        drifting=lambda: dict(role='assistant',content=chinese)
+        self.replies(call('define_done',dict(check='the file exists')),drifting(),drifting(),drifting())
+        goal=self.cmd('once',['--goal','Create the file.'],code=22)
+        self.assertEqual(goal['state'],'paused')
+        self.assertIn('plain text',goal['error'])
+        events=self.cmd('events')
+        pauses=[e for e in events if e['kind']=='plain_text_pause']
+        self.assertEqual(len(pauses),1,'the third plain reply pauses it even when it drifted')
+        self.assertEqual(pauses[0]['data']['replies'],3)
+        self.assertNotIn('plain_answer',[e['kind'] for e in events],'no harness note was read as the human')
+        drifts=[e['data'] for e in events if e['kind']=='language_drift']
+        self.assertEqual([d['nudged'] for d in drifts],[True,False,False],
+                         'one nudge, then the cadence, then none for the turn that never comes')
+        applied=[e['data'] for e in events if e['kind']=='steers_applied']
+        self.assertTrue(applied,'the drift nudge was consumed as a nudge')
+        self.assertEqual([a['human'] for a in applied],[False],'the batch is the runtime\'s own note, not theirs')
+
+    def test_a_stale_plain_dispatch_is_asked_again_not_recommitted(self):
+        # `_tick` computes `_plain_dispatch(gid)` before the language check writes an event and an
+        # inbox row, then `_plain_reply` re-committed that snapshot with `self.plain_replies[gid]=count`. Today
+        # nothing between the two moves the run, so this is an invariant, not a live bug; the guard makes it one the
+        # code holds instead of one the comment claims. Handed a snapshot that disagrees with the live run, the reply
+        # is counted from the live value.
+        self.gates_on()
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Create the file.');rt.store.update(gid,done_check='x',state='working')
+            stale=rt._plain_dispatch(gid)         # what `_tick` hands over: count 1 of a fresh run
+            rt.plain_replies[gid]=1               # a write between the two calls moves the run
+            rt._plain_reply(gid,stale)
+            nudges=[e for e in rt.store.events() if e['kind']=='plain_text_nudge']
+            self.assertEqual(nudges[-1]['data']['replies'],2,'the reply is counted from the live run, not the stale one')
+            self.assertEqual(rt.plain_replies[gid],2)
+        finally:rt.mail.close();rt.store.close()
+
+    def test_the_language_check_is_handed_the_answering_brains_config(self):
+        # `check` was called without `cfg`, so the drift event's brain came from a second read of
+        # `rt.model.config` inside `sim.serving`. Today that is the same dict as `rt.config`, which is why this was
+        # called an invariant rather than a bug; a fallback turn is where the two can differ. The contract pinned
+        # here is the call itself: `_tick` hands `check` the answering model's own config object, not a re-read.
+        from caminus.ember.resident import language as langmod
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            rt.loop_gates=True
+            class Answering:
+                # a distinct config object, as a fallback's client carries: same keys, another dict
+                def __init__(self,model):self._model,self.config=model,dict(model.config)
+                def __getattr__(self,name):return getattr(self._model,name)
+            rt.model=Answering(rt.model)
+            asked=[]
+            real=langmod.check
+            def spy(runtime,gid,text,cfg=None,due=True):
+                asked.append(cfg)
+                return real(runtime,gid,text,cfg=cfg,due=due)
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            self.replies(dict(role='assistant',content=zh))
+            with unittest.mock.patch.object(langmod,'check',spy):
+                self.assertTrue(rt._tick(gid))
+            self.assertEqual(len(asked),1,'the tick censused its reply')
+            self.assertIs(asked[0],rt.model.config,'the check is handed the answering brain\'s config object')
+            self.assertIsNot(asked[0],rt.config,'not the agent config re-read: those differ on a fallback turn')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_humans_message_still_answers_a_plain_reply(self):
+        # a row the human wrote is not marked `harness`, so a plain reply to their
+        # message is still told to carry on and still starts the streak over. Their messages did not get quieter.
+        self.gates_on()
+        self.replies(call('define_done',dict(check='the file exists')))
+        goal=self.cmd('once',['--goal','Create the file.'],code=24)
+        self.cmd('send',['Carry on and create it.','--goal-id',goal['id']])
+        self.replies(dict(role='assistant',content='On it.'),
+                     call('verify',dict(evidence='the file is there')),call('finish',dict(summary='Done.')))
+        out=self.cmd('once',['--goal-id',goal['id']])
+        self.assertEqual(out['state'],'completed')
+        events=self.cmd('events')
+        self.assertIn('plain_answer',[e['kind'] for e in events],'their message is still an answer')
+        self.assertNotIn('plain_text_pause',[e['kind'] for e in events])
+        bodies=[b for k,b in Endpoint.seen if k==self.key]
+        self.assertTrue(any('Carry on with the goal' in json.dumps(b) for b in bodies),
+                        'the answer is still told to carry on, not counted')
 
 
     def test_the_same_call_failing_twice_is_refused(self):
@@ -1652,7 +1747,7 @@ if name == 'weasyprint': (site / 'weasyprint.py').write_text(os.environ['FAKE_WE
         rt=Runtime(self.home)
         try:
             self.assertNotIn('browser',[t['function']['name'] for t in rt.tools])
-            self.assertNotIn('use browser',prompt.render(self.home))
+            self.assertNotIn('use browser',prompt.render(self.home,language='English',source='config'))
             with self.assertRaises(ValueError) as cm:browser.call(rt,'g',uuid.uuid4().hex,dict(action='open',url='http://x.org/'))
             self.assertIn('no Chrome',str(cm.exception))
         finally:rt.mail.close();rt.store.close()
@@ -1863,6 +1958,12 @@ if name == 'weasyprint': (site / 'weasyprint.py').write_text(os.environ['FAKE_WE
             inbox=[r['text'] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=?',(gid,))]
             self.assertTrue(any('read its first error' in t and 'asked for by your human' in t for t in inbox))
             self.assertTrue(rt.store.pending_request(gid,'interrupt'),'the reply being written is dropped')
+            # the note is the runtime's own, not the human speaking. Inserted with three columns,
+            # `source` took its '' default (the human), so `_answering` read the advisor's note as their answer
+            # and the plain-text pause reset on a stalled goal, the very behaviour this PR fixes elsewhere.
+            rows=list(rt.store.db.execute("SELECT text,source FROM inbox WHERE goal=? AND text LIKE '%read its "
+                                          "first error%'",(gid,)))
+            self.assertEqual(rows[0]['source'],'harness','the advisor review is a harness note, not the human')
         finally:rt.mail.close();rt.store.close()
 
     def test_the_status_line_shows_a_speed_only_while_it_is_current(self):
@@ -2586,6 +2687,47 @@ for line in sys.stdin:
         try:self.assertTrue(rt.memory.search('flux capacitor')['hits'])
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_second_opener_that_lost_the_history_index_race_builds_nothing_twice(self):
+        # #390 review, Ember P1: `fresh` is snapshotted under the write lock, but the CREATE and the backfill
+        # run after that lock is released, so two processes opening a pre-FTS database at once (the resident
+        # daemon and the CLI) both see it missing and both build. FTS5 enforces rowid uniqueness, so the
+        # loser's first `INSERT` of a rowid the winner had written raised `IntegrityError: constraint failed`
+        # straight out of `Store.__init__`. `_build_history_fts(True)` is exactly one such opener's pass, so
+        # running it twice is the race: the second must be a no-op, not a crash, and must not double-index.
+        s=Store(self.home/'ftsrace')
+        try:
+            gid=s.enqueue('A goal with history.')
+            s.event('assistant',dict(content='the flux capacitor needs a rebuild'),gid)
+            s.db.execute('DROP TABLE history_fts')
+            s._build_history_fts(True)      # the opener that won the CREATE
+            s._build_history_fts(True)      # the one that lost it, still holding `fresh=True`
+            hits=s.db.execute("SELECT seq FROM history_fts WHERE history_fts MATCH 'capacitor'").fetchall()
+            self.assertEqual(len(hits),1,'each event is indexed once, not twice')
+        finally:
+            s.close()
+
+    def test_a_human_message_that_starts_with_a_bracket_is_still_withdrawable(self):
+        # #390 review, Ember P2: `HUMAN_ROWS` applied the leading-`[` rule to every row, so a human steer whose
+        # text starts with `[` (a pasted log line, `[WIP] not finished`) read as a harness note: up-arrow would
+        # not withdraw it and a held interrupt would not lift on it. Every writer files the owner's words as
+        # `HUMAN` ('human') now, and the shape rule covers only a pre-column row still at the column default.
+        gid=self.cmd('send',['a goal'])['id']
+        pasted='[2026-11-28] build failed: see log'
+        self.cmd('send',[pasted,'--goal-id',gid,'--steer'])
+        rt=Runtime(self.home)
+        try:
+            row=rt.store.db.execute('SELECT source FROM inbox WHERE goal=? AND consumed=0',(gid,)).fetchone()
+            self.assertEqual(row['source'],'human',"the owner's own message is labelled, not left at the default")
+            self.assertEqual(rt.store.unsend(gid),(gid,pasted),
+                             'a human message that starts with `[` is still theirs to withdraw')
+            # and the interrupt hold: the same message lifts it
+            self.cmd('send',['[WIP] not finished','--goal-id',gid,'--steer'])
+            self.replies(dict(role='assistant',content='noted'))
+            rt._held[gid]=time.time()
+            self.assertTrue(rt._tick(gid),'a human message that starts with `[` lifts the interrupt hold')
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_sim_records_a_prediction_observes_it_and_exports_jsonl(self):
         # issue #341: a structured record before a harness change, carrying the brain that wrote it; the
         # observation after CI is a new version of the same id; the log is searchable, exportable as JSONL,
@@ -2667,7 +2809,7 @@ for line in sys.stdin:
             self.assertEqual(rec['brain'],dict(provider='',model='local-27b',effort=''),
                              'the predictor names the brain that wrote the prediction')
             # the rewrite routes through the same validation the tool uses: restating a prediction field is the
-            # rewording the reviewer reproduced, whatever action name carries it in
+            # rewording this guards against, whatever action name carries it in
             with self.assertRaises(ValueError):
                 simmod.tool(rt,gid,dict(action='record',id=rec['id'],status='observed',observed='CI green',
                                         change='a different change',predicted='a different prediction'))
@@ -2744,8 +2886,8 @@ for line in sys.stdin:
             cfg=json.loads((self.home/'config.json').read_text());cfg['sim']=False
             atomic_json(self.home/'config.json',cfg);rt._follow_config()
             self.assertNotIn('sim',[t['function']['name'] for t in rt.tools])
-            self.assertNotIn('SIM: predict',render(self.home,sim=False))
-            self.assertIn('SIM: predict',render(self.home))
+            self.assertNotIn('SIM: predict',render(self.home,sim=False,language='English',source='config'))
+            self.assertIn('SIM: predict',render(self.home,language='English',source='config'))
             self.assertEqual([h for h in rt.memory.search('zzmarker')['hits'] if h['where'].endswith('· sim')],[])
             cfg['sim']=True;atomic_json(self.home/'config.json',cfg);rt._follow_config()
             self.assertIn('sim',[t['function']['name'] for t in rt.tools])
@@ -4230,6 +4372,1636 @@ for line in sys.stdin:
             self.assertEqual(r['happened'],'timeout')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_reply_that_slides_into_chinese_is_nudged_in_english(self):
+        # issue #354: mid-goal a reply switched to Chinese while the owner works in English. The prompt names the
+        # language; a reply whose most units are in another script is an event carrying the brain that wrote it,
+        # and the goal's next turn reads one short nudge back to English.
+        chinese='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        slid=call('terminal',dict(command='printf ok'));slid['content']=chinese
+        self.replies(slid,call('finish',dict(summary='Opened the pull request.')))
+        goal=self.cmd('once',['--goal','Open the pull request against ember-next.'])
+        self.assertEqual(goal['state'],'completed')
+        drifts=[e['data'] for e in self.cmd('events') if e['kind']=='language_drift']
+        self.assertEqual(len(drifts),1)
+        self.assertEqual((drifts[0]['script'],drifts[0]['language'],drifts[0]['nudged']),('Han','English',True))
+        self.assertEqual(drifts[0]['brain']['model'],'fixture','the brain that wrote the drift is named')
+        # the nudge rides the goal's next turn, its plan kept, and the request's prompt names English. Both reads are
+        # this test's own requests: `Endpoint.seen` is shared by every test in the run (other tests set another
+        # `language`), so the first request of the run is not necessarily this home's first.
+        sent=[body for key,body in Endpoint.seen if key==self.key]
+        body=json.dumps(sent[-1])
+        self.assertIn('[nudge #',body)
+        self.assertIn('Reply in '+REPLY_LANGUAGE,body,
+                      'the goal names no language (Latin script), so the nudge describes it')
+        self.assertIn(REPLY_LANGUAGE,json.dumps(sent[0]))
+        self.assertEqual([x['kind'] for x in self.steers(goal['id'])],['nudge'])
+
+    def test_an_english_reply_quoting_chinese_is_not_a_drift(self):
+        # a reply that quotes a log line, a path or a word in another script is English: the census counts words,
+        # so a few CJK characters inside an English sentence stay far under the majority, and no nudge is queued.
+        quoted=call('terminal',dict(command='printf ok'))
+        quoted['content']=('The build printed \u5206\u652f\u5df2\u63a8\u9001 once, which is the Chinese for '
+                           '"the branch was pushed"; the PR is open against ember-next.')
+        self.replies(quoted,call('finish',dict(summary='Opened the pull request.')))
+        goal=self.cmd('once',['--goal','Open the pull request against ember-next.'])
+        self.assertEqual(goal['state'],'completed')
+        self.assertNotIn('language_drift',[e['kind'] for e in self.cmd('events')])
+        self.assertEqual(self.steers(goal['id']),[])
+
+    def test_a_fully_quoted_foreign_sentence_is_not_a_drift(self):
+        # a quotation is a citation, not the reply's language: an owner who quotes a whole foreign sentence inside a
+        # correct English reply must not be nudged, even though the quoted characters are most of its units (#354
+        # . A straight apostrophe (`don't`) is not read as an opening quote.
+        from caminus.ember.resident import language
+        self.assertIsNone(language.drift(
+            "The reply said '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002' and then opened it.",
+            ('Latin',)))
+        self.assertIsNone(language.drift('It printed \u201c\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 '
+                                         'PR\u3002\u201d in the log.', ('Latin',)))
+        self.assertEqual(language.units("Don't")[1], 2,
+                         'an apostrophe ends a run of letters: a contraction is two units')
+        quoted=call('terminal',dict(command='printf ok'))
+        quoted['content']=("The reply said '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002' and "
+                           'then opened the pull request.')
+        self.replies(quoted,call('finish',dict(summary='Opened the pull request.')))
+        goal=self.cmd('once',['--goal','Open the pull request against ember-next.'])
+        self.assertEqual(goal['state'],'completed')
+        self.assertNotIn('language_drift',[e['kind'] for e in self.cmd('events')])
+        self.assertEqual(self.steers(goal['id']),[])
+
+    def test_every_derived_language_name_has_a_script_table(self):
+        # `check`'s "no script table" event only fires for `source == 'config'`, so a name that
+        # is DERIVED (`derive` -> `_LANG_OF`) and has no table would leave the drift check switched off with
+        # nothing in the log saying why. That branch is unreachable only while every `_LANG_OF` value has a table;
+        # this is that invariant, so adding a script to `_LANG_OF` without a table fails here rather than
+        # silently disabling the check on a derived session.
+        from caminus.ember.resident import language
+        derived=sorted(set(language._LANG_OF.values()))
+        self.assertEqual([n for n in derived if not language.named(n,'derived')['scripts']],[],'each derived name censuses')
+        # and the guard's premise holds the other way too: a DERIVED name is never read from its own spelling, so
+        # a table-less one stays ``. A *configured* name is, which is the safer shape: `--to Pali`
+        # used to switch the whole check off and left a session unheld with one log line as evidence.
+        self.assertEqual(language.named('Pali','derived')['scripts'],())
+        self.assertEqual(language.named('Pali','config')['scripts'],('Latin',),'a configured name censuses its own script')
+        self.assertEqual(language.named('\u092a\u093e\u0932\u0940','config')['scripts'],('Devanagari',))
+        self.assertEqual(language.named('\u16a0\u16a2\u16a6\u16a8','config')['scripts'],(),
+                         'a name whose letters are in no known script is still off')
+
+    def test_a_multiline_quotation_stays_in_the_census_in_every_quote_form(self):
+        # Bounding a quote pair to one line buys the stray-quote fix at a cost - a genuine
+        # quotation that spans lines is no longer read as a citation, so its units stay in the census and a short
+        # English reply around it measures as Han. The bound is uniform: the typographic forms used to cross
+        # lines, and a pair opened in one paragraph and closed in another swallowed the prose between them (73
+        # characters in and 6 out). The cost is now the same in every form, and this is the
+        # boundary, measured: restating it for one form only is how this test went stale against the fix (CI
+        # caught the typographic half still asserting the pre-fix behaviour). A miss would be the
+        # silent failure this feature exists to prevent, a nudge is visible and cheap, so the bound stays.
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
+        body='\n'.join([zh]*3)
+        for open_q,close_q,form in (('"','"','straight'),('\u201c','\u201d','typographic')):
+            multi='The log said:\n'+open_q+body+close_q+'\nand then the PR was opened.'
+            self.assertEqual(language.drift(multi,('Latin',))[0],'Han',
+                             'a multi-line %s citation stays in the census'%form)
+            inline='The log said: '+open_q+zh+close_q+' and then the PR was opened.'
+            self.assertIsNone(language.drift(inline,('Latin',)),
+                              'the same paragraph in one-line %s quotes is a citation'%form)
+
+    def test_a_stray_straight_quote_does_not_blind_the_rest_of_the_reply(self):
+        # `_QUOTED` paired two strays across a newline and dropped everything between them, so a
+        # genuine drift after a markdown attribute (`href="x`) was never censused. The straight-quote pair is now
+        # bounded to one line: two strays on different lines no longer pair, and a real one-line citation is still
+        # dropped as before. The first assertion is the defect (old census was {'Latin': 4}, no drift); the second
+        # is the guard that the fix did not stop quotations being citations.
+        from caminus.ember.resident import language
+        han=('\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
+             '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002')
+        reply='The template is href="x and it works.\n'+han+'\nDone, see the log."'
+        self.assertEqual(language.drift(reply,('Latin',)),('Han',0.5333333333333333),
+                         'a stray quote above the reply does not hide the drift below it')
+        self.assertEqual(language.units(language.prose('He said "'+han+'" and opened it.'))[0]['Latin'],5,
+                         'a one-line quotation is still a citation and stays out of the census')
+
+    def test_short_straight_quoted_labels_are_terms_and_a_language_quote_is_still_a_citation(self):
+        # the straight-quote pair is only a quotation because of its punctuation, and a narration
+        # that labels four flags (`set the flag "开" and the label "关"`) put a drifting reply's every foreign unit
+        # inside one-line pairs, so `prose()` dropped them and the census was pure English: a drift that never fired.
+        # The span's units decide now. The first probe is the defect (old census was {'Latin': 2}, drift None).
+        from caminus.ember.resident import language
+        labels='Flags "\u5f00" "\u5173" "\u505c" "\u8d70" set.'
+        self.assertEqual(language.units(labels),({'Latin': 2, 'Han': 4}, 6),
+                         'a short straight-quoted label is the reply\'s own word, not a citation')
+        self.assertEqual(language.drift(labels,('Latin',)),('Han',.6666666666666666),
+                         'a reply whose foreign units are all short quoted labels is still a drift')
+        # the floor is length, not script: English labels in English prose stay English, and `don't`/`it's` are
+        # still apostrophes (the closing-quote guard above), so the count is the narration around them
+        self.assertIsNone(language.drift('Set the flag "on" and the label "off" today.',('Latin',)),
+                          'labels in the owner\'s own script change nothing')
+        # and a whole quoted sentence is still a citation at any length: the floor must not re-open that
+        han='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
+        self.assertIsNone(language.drift('He said "'+han+'" and opened it.',('Latin',)),
+                          'a quoted foreign sentence is still a citation')
+        self.assertNotIn('Han', language.units('He said "'+'\u5f00\u5173\u505c\u8d70\u5206\u652f\u5df2\u63a8\u9001'+'" x.')[0],
+                         'ten units clears the floor: a quote of that length is a citation, not a label')
+
+    def test_a_typographic_quotation_is_bounded_to_one_line_and_a_short_label_is_kept(self):
+        # the typographic pair had no line bound, unlike the straight pair, so a quotation opened
+        # in one paragraph and closed in another censused away the prose between them (`“Run summary:\n…\n” done`
+        # was 39 characters in, 6 out) and a reply could never drift inside it. The line bound is the fix; a quoted
+        # sentence on one line is still a citation, and a short curly-quoted label is still the reply's own word.
+        from caminus.ember.resident import language
+        han='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\uff0c\u8bf7\u68c0\u67e5\u65e5\u5fd7\u3002'
+        crossing='\u201cRun summary:\n'+han+'\u201d done'
+        self.assertEqual(language.drift(crossing,('Latin',)),('Han',0.7647058823529411),
+                         'a curly quote that crosses a line does not hide the drift inside it')
+        self.assertEqual(language.units(crossing),({'Latin': 4, 'Han': 13}, 17),
+                         'the prose between the two lines stays in the census')
+        # the line bound must not re-open the citation rule: the same span on one line is a quotation
+        one_line='\u201c'+han.replace('\n',' ')+'\u201d done'
+        self.assertEqual(language.units(one_line),({'Latin': 1}, 1),
+                         'a one-line curly quotation is still a citation')
+        # and the floor is one rule for every form: `“开”` is the same label as `"开"`
+        labels='Flags \u201c\u5f00\u201d \u201c\u5173\u201d set.'
+        self.assertEqual(language.units(labels),({'Latin': 2, 'Han': 2}, 4),
+                         'a short curly-quoted label is not a citation')
+        self.assertIsNone(language.drift(labels,('Latin',)),
+                          'nor does a short curly-quoted label make English prose a drift')
+
+    def test_a_reply_of_quoted_terms_alone_is_not_a_reply_in_that_language(self):
+        # the short-quote floor keeps a label, so a reply that is nothing but labels
+        # (`"\u8c22\u8c22" "\u4f60\u597d" "\u518d\u89c1"`) censused as six Han units and no owner units, and the
+        # wholly-foreign floor held a correct short reply as a drift. The floor rests on the reply being
+        # *written* in that language; quoted terms are not. What the rule must not do is stop holding the
+        # shapes either side of it: an unquoted term keeps the drift, and a term the reply frames in its own
+        # language keeps it too.
+        from caminus.ember.resident import language
+        terms='"\u8c22\u8c22" "\u4f60\u597d" "\u518d\u89c1"'
+        self.assertEqual(language.units(terms),({'Han': 6}, 6),
+                         'the census still counts the labels: six Han units, none the owner\'s')
+        self.assertIsNone(language.drift(terms,('Latin',)),
+                          'quoted terms alone are a list, not a reply in that language')
+        self.assertIsNone(language.drift('ok '+terms,('Latin',)),
+                          'one borrowed owner unit does not turn the list into a reply')
+        # the neighbours: unquoted Han still drifts, and so does a label around the owner's own word
+        self.assertEqual(language.drift('\u597d\u7684 "\u8c22\u8c22"',('Latin',)),('Han',1.0),
+                         'unquoted Han in the reply is still a drift')
+        self.assertEqual(language.drift('\u6587\u4ef6\u5728',('Latin',)),('Han',1.0),
+                         'an unquoted short foreign reply is still a drift')
+        self.assertEqual(language.drift('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002',('Latin',)),('Han',1.0),
+                         'a whole short reply in another script is still a drift')
+        # and the mixed-floor shapes keep its second value: two owner units buy the 6-unit floor, quoted or not
+        self.assertEqual(language.drift('Flags "\u5f00" "\u5173" "\u505c" "\u8d70" set.',('Latin',)),
+                         ('Han',.6666666666666666),
+                         'a drift whose foreign units are labels, in a reply with its own prose, is still held')
+
+    def test_a_reply_is_censused_in_one_prose_pass_and_prose_is_not_idempotent(self):
+        # `units` handed `prose(text)` to `_census`, which applied `prose` again, and
+        # the quote floor reached the same private counter, so the text the checker recorded and the text the floor
+        # measured were two passes whose agreement nothing pinned. Ordinary replies strip to a fixed point, so no
+        # wrong nudge was reproduced then; a quote/tick shape like this one is not a fixed point (`"`"`x开x"` reads
+        # as `" x开x"` once, `' '` twice), and the old double pass censused the whole reply as nothing at all.
+        from caminus.ember.resident import language
+        q,tick='"','`'
+        tricky=q+tick+q+tick+'x\u5f00x'+q
+        self.assertEqual(language.prose(language.prose(tricky)),' ',
+                         'the shape this pins: a second `prose()` pass empties what the first one kept')
+        self.assertEqual(language.prose(tricky),q+' x\u5f00x'+q,'one pass keeps the reply it reads')
+        self.assertEqual(language.units(tricky),({'Latin': 2, 'Han': 1}, 3),
+                         'one prose pass per reply: the old census was ({}, 0) here (the defect)')
+        # the floor is still on the span's units, and the two forms of the label pin still read the same
+        labels='Flags "\u5f00" "\u5173" "\u505c" "\u8d70" set.'
+        self.assertEqual(language.units(labels),({'Latin': 2, 'Han': 4}, 6),'a short label is still a term')
+        # and the clause pass under a spaceless owner takes the clauses `prose()` already produced
+        self.assertEqual(language.drift('\u5206\u652f\u5df2\u63a8\u9001 "ok" \u73b0\u5728\u5f00 PR\u3002',('Han',)),None,
+                         'a borrowed Latin term inside a Han clause is a term, not a drift')
+        mixed='\u5df2\u63a8\u9001\u3002We pushed the branch and opened the pull request for review.\u3002'
+        hit=language.drift(mixed,('Han',))
+        self.assertEqual(hit[0],'Latin','a clause that is another script is still the reply switching')
+        self.assertAlmostEqual(hit[1],11/14,places=6,msg="the share is the sum of the foreign clause's units")
+
+    def test_the_prompt_op_and_a_live_session_name_the_same_language(self):
+        # `agent prompt` reads the language through `language.from_home` and a live session
+        # through `language.owner`; they agree by construction (config `language`, then the same goal window
+        # through `derive`) but nothing bound them. This reads ONE home through both for the three sources -
+        # derived goals, a named config, and a config the session cannot read - so a change to either path alone
+        # fails here rather than shipping a prompt that disagrees with the session.
+        from caminus.ember.resident import language
+        from caminus.ember.resident.store import atomic_json
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],language.from_home(self.home)['name'],
+                             'a derived name is the same through both paths')
+        finally:
+            rt.mail.close();rt.store.close()
+        cfg=json.loads((self.home/'config.json').read_text())
+        cfg['language']='French';atomic_json(self.home/'config.json',cfg)
+        rt=Runtime(self.home)
+        try:
+            self.assertEqual((language.owner(rt)['name'],language.from_home(self.home)['name']),
+                             ('French','French'),'a named language is the same through both paths')
+        finally:
+            rt.mail.close();rt.store.close()
+        cfg.pop('language',None);cfg['sim']=True;atomic_json(self.home/'config.json',cfg)
+        (self.home/'config.json').write_text('{"language": ')
+        self.assertIn('config.json',self.cmd('prompt',[],code=1)['error'],
+                      'a corrupt config is refused by the prompt op, as by `agent language`')
+
+    def test_an_unbalanced_fence_is_blinded_like_a_closed_one(self):
+        # a reply cut off mid-block (or a ```markdown that never closes) has no closing fence; the code body is not
+        # the reply's language, so the narration must be censused alone. With the body left in, its CJK literals
+        # outweigh the narration and a correct English reply drifts.
+        from caminus.ember.resident import language
+        fenced=('Checked the store, then wrote the fixture:\n```python\ndoc = "\u6587\u4ef6\u5728"\n'
+                'more("\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002")\n')
+        self.assertIsNone(language.drift(fenced, ('Latin',)))
+        closed=('Checked the store, then wrote the fixture:\n```python\ndoc = "\u6587\u4ef6\u5728"\n```\n'
+                'The branch is pushed and the pull request is open.')
+        self.assertIsNone(language.drift(closed, ('Latin',)))
+        # narration before the fence really in the other script is still held
+        self.assertEqual(language.drift('\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002\n```\ncode()\n',
+                                        ('Latin',))[0], 'Han')
+        # and text after an unterminated fence is the block's, not the reply's, so it is not censused (the cost of
+        # blinding a block with no closing fence: a reply cut off mid-block is read by its narration alone)
+        self.assertIsNone(language.drift('Done:\n```\ncode()\n\n\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002',
+                                         ('Latin',)))
+
+    def test_a_goal_that_keeps_drifting_is_nudged_again_only_after_the_interval(self):
+        # a reply that keeps drifting is detected on every turn, so the interval counts from the last *nudged*
+        # drift (not the last detection): turn 2 drifts but is not nudged, turn 4 is nudged again. Counting from
+        # the detection would push the next nudge back on every turn and never fire a second time.
+        from caminus.ember.resident import language
+        chinese='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        turns=[]
+        for _ in range(4):
+            turn=call('terminal',dict(command='printf ok'));turn['content']=chinese;turns.append(turn)
+        self.replies(*turns,call('finish',dict(summary='Opened the pull request.')))
+        goal=self.cmd('once',['--goal','Open the pull request against ember-next.'])
+        self.assertEqual(goal['state'],'completed')
+        drifts=[e['data'] for e in self.cmd('events') if e['kind']=='language_drift']
+        self.assertTrue(len(drifts)>=3,'every drifting reply is an event')
+        self.assertEqual([s['kind'] for s in self.steers(goal['id'])],['nudge','nudge'],'two nudges read, one per interval')
+        self.assertTrue(drifts[0]['nudged'] and not drifts[1]['nudged'],'the turn after a nudge is detected, not nudged')
+        self.assertTrue(any(d['nudged'] for d in drifts[language.DRIFT_EVERY:]),'the interval brings the nudge back')
+
+    def test_calls_finish_reads_every_shape_the_normalizer_emits(self):
+        # `_calls_finish` reads a call's name over the OpenAI and flat shapes, so an adapter shape
+        # neither covers would read as "not a finish" and the drift nudge it queued would defer the `_finish` on the
+        # same tick. Every adapter reply passes through `Model._message` before `_tick` sees it (`complete` returns
+        # its output for OpenAI, the streamed reply, and the Anthropic tool_use blocks): it validates each call and
+        # emits one shape, so the flat read is the fallback for hand-built replies, not a guess about adapters.
+        from caminus.ember.resident import model as mod
+        from caminus.ember.resident.runtime import _calls_finish
+        m=mod.Model(dict(endpoint='http://127.0.0.1:9/v1'))
+        call=dict(id='c1',type='function',function=dict(name='finish',arguments='{}'))
+        for raw in (dict(content='',tool_calls=[call]),                                  # OpenAI, content empty
+                    dict(content=[dict(type='text',text='done')],tool_calls=[call])):    # typed blocks
+            out=m._message(raw)
+            self.assertTrue(_calls_finish(out['tool_calls']),raw)
+            self.assertEqual([c['function']['name'] for c in out['tool_calls']],['finish'],
+                             'the normalizer emits one shape whatever the adapter sent')
+        # The shapes named above never reach the tick: the normalizer refuses them instead of storing a reply
+        # whose finish would read as "not a finish".
+        for bad in (['finish'],[dict(id='c3',function='finish')],[dict(id='c4',function=dict(name=7,arguments='{}'))]):
+            with self.assertRaises((ValueError,TypeError)):
+                m._message(dict(content='done',tool_calls=bad))
+        # A reply with no finish call is false in every shape, and the flat shape hand-built replies use still reads.
+        self.assertFalse(_calls_finish([dict(id='c5',type='function',function=dict(name='terminal',arguments='{}'))]))
+        self.assertFalse(_calls_finish(None))
+        self.assertTrue(_calls_finish([dict(name='finish',arguments='{}')]))
+
+    def test_the_language_setting_names_the_prompt_and_auto_derives_it_again(self):
+        # the owner's language is a session setting (`agent language --to LANGUAGE`), read by `agent prompt`
+        # before a turn, so the setting and the prompt cannot disagree; `--auto` drops it and the owner's own
+        # goals name the language again.
+        out=self.cmd('language',[])
+        self.assertEqual((out['language'],out['scripts'],out['source'],out['check']),
+                         ('English',['Latin'],'default',True),'no setting and no derivation: the default')
+        self.assertIn('--to LANGUAGE',out['note'],'the default says it is one, and how to name a language')
+        text=self.cmd('prompt',[])['prompt']
+        self.assertNotIn('Your human works in',text,'the default names no language')
+        self.assertIn(REPLY_LANGUAGE,text)
+        out=self.cmd('language',['--to','Chinese'])
+        self.assertEqual(out,dict(language='Chinese',scripts=['Han'],source='config',check=True))
+        self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Chinese')
+        self.assertIn('Your human works in Chinese',self.cmd('prompt',[])['prompt'])
+        self.cmd('language',['--to','Chinese','--auto'],code=1)
+        out=self.cmd('language',['--auto'])
+        self.assertEqual((out['language'],out['scripts'],out['source'],out['check']),
+                         ('English',['Latin'],'default',True))
+        self.assertNotIn('language',json.loads((self.home/'config.json').read_text()))
+
+    def test_a_goal_that_pastes_another_script_does_not_name_the_session(self):
+        # `derive` must not count a pasted excerpt (a fenced block, an inline span, a log line) as the owner's
+        # voice: letters over prose, so a goal that is really Chinese still names Chinese and an English goal
+        # around a Chinese log line does not.
+        from caminus.ember.resident import language
+        self.assertIsNone(language.derive(['Fix the failing push step. Log: \u6d4b\u8bd5\u5931\u8d25\u4e86\uff0c'
+                                           '\u5206\u652f\u5df2\u63a8\u9001\uff0c\u8bf7\u68c0\u67e5\u3002']),
+                          'a pasted CJK log line does not outvote the owner')
+        self.assertEqual(language.derive(['\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                                          '\u7136\u540e\u5f00 PR\u3002'])['name'],'Chinese','a Chinese goal still names it')
+        self.assertIsNone(language.derive(['Fix the failing push step. ```\u5206\u652f\u5df2\u63a8\u9001\u3002```']),
+                          'a fenced block is not the owner\'s prose')
+        self.assertIsNone(language.derive(['ok']),'too few letters cannot name a language')
+        # (answered, not a defect): a reply of pure kana with no kanji is Japanese, not Chinese.
+        # `per` holds no Han at all there, so the Han branch never runs and the Kana majority decides.
+        self.assertEqual(language.derive(['\u306f\u3044\u3001\u305d\u3046\u3067\u3059\u3002'])['name'],'Japanese',
+                         'pure kana, no kanji, is still Japanese')
+        self.assertEqual(language.derive(['\u305d\u3046\u3067\u3059\u306d\u3001\u308f\u304b\u308a\u307e\u3057\u305f\u3002'
+                                          '\u30c6\u30b9\u30c8\u3092\u5b9f\u884c\u3057\u3066\u304b\u3089\u30d7\u30c3'
+                                          '\u30b7\u30e5\u3057\u307e\u3059\u3002'])['name'],'Japanese')
+
+    def test_a_latin_script_corpus_names_no_language_and_says_so(self):
+        # one Latin script is English, Spanish, French and German alike: letters cannot name a language from
+        # it, so a Spanish owner keeps the documented default instead of being told they work in English, and
+        # `agent language` says the answer is the default rather than a derivation.
+        from caminus.ember.resident import language
+        self.assertIsNone(language.derive(['Arregla el paso de push y revisa el log, por favor. El objetivo '
+                                           'esta en el informe, revisalo y dime.']),
+                          'a Latin corpus names no language')
+        self.assertIsNone(language.derive(['Fix the failing push step and open the pull request against ember-next.']),
+                          'English prose is a Latin corpus too: the default, not a derivation')
+        out=self.cmd('language',[])
+        self.assertEqual((out['language'],out['source']),('English','default'))
+        self.assertIn('--to LANGUAGE',out['note'])
+
+    def test_a_plain_japanese_goal_names_japanese_and_its_reply_is_held(self):
+        #(a): `_decisive` ran the DERIVE_SHARE test on the largest SINGLE script, so a plain
+        # Japanese goal (Han 15 against Kana 11: Han is .58 of the letters) derived nothing, `owner` fell back to
+        # the default and `check` held every correct Japanese reply to `('Latin',)`. Han and Kana are pooled for
+        # the share now, which is what the module docstring and the docs row already said they were.
+        from caminus.ember.resident import language
+        jp=('\u8a8d\u8a3c\u51e6\u7406\u306e\u4e0d\u5177\u5408\u3092\u4fee\u6b63\u3057\u3066\u3001'
+            '\u5909\u66f4\u5185\u5bb9\u3092\u5831\u544a\u3057\u3066\u304f\u3060\u3055\u3044\u3002')
+        jp2='\u5931\u6557\u3057\u305f\u30c6\u30b9\u30c8\u3092\u4fee\u6b63\u3057\u3066\u5909\u66f4\u3092\u9001\u4fe1'
+        reply=('\u8a8d\u8a3c\u51e6\u7406\u3092\u4fee\u6b63\u3057\u307e\u3057\u305f\u3002'
+               '\u30c6\u30b9\u30c8\u306f\u3059\u3079\u3066\u901a\u3063\u3066\u3044\u307e\u3059\u3002')
+        # the defect's own numbers: neither script reaches DERIVE_SHARE alone
+        self.assertEqual(language.letters(jp),({'Han':15,'Kana':11},26),'a plain Japanese goal is Han-majority')
+        self.assertEqual((language.derive([jp])['name'],language.derive([jp])['scripts']),('Japanese',('Han','Kana')),
+                         'kanji and kana together are the one language the goal is written in')
+        self.assertEqual(language.derive([jp2])['name'],'Japanese')
+        # the consequence: measured against Latin, a correct reply is a Kana drift
+        self.assertEqual(language.drift(reply,('Latin',)),('Kana',1.0),'the pre-fix consequence, pinned')
+        self.assertIsNone(language.drift(reply,('Han','Kana')),'a correct Japanese reply is not a drift')
+        # and through `check`, which is what the turn actually calls
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue(jp)
+            self.assertEqual(language.check(rt,gid,reply),'','no nudge for a reply in the owner\'s own scripts')
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
+                'and no drift event either')
+            self.assertEqual((language.owner(rt)['name'],language.from_home(self.home)['name']),
+                             ('Japanese','Japanese'),'the turn and the CLI read the same derivation')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_kanji_heavy_japanese_goal_is_named_japanese_too(self):
+        # `_pooled` named Kana only at `KANA_SHARE` (.15) of the
+        # Han+Kana pool, so a kanji-heavy goal missed it — `国際化対応を実装` is 7 Han and 1 Kana (.125),
+        # `依存関係を整理` is 6 and 1 — derived `Chinese`, and every correct Japanese reply of such a session
+        # was a Kana drift against `('Han',)`: the same wrong verdict at a narrower share. Chinese prose
+        # has no kana at all, so any kana in the pool answers it. Measured over 13 real Japanese goals and 15
+        # Chinese ones: no threshold from .15 down to .01 misnamed a single Chinese goal as Japanese, and every
+        # threshold above .01 still missed 8 of the 13 Japanese ones.
+        from caminus.ember.resident import language
+        for jp in ('国際化対応を実装', '依存関係を整理', '日本語対応を追加'):
+            self.assertEqual(language.derive([jp])['name'], 'Japanese', jp)
+        reply = '国際化対応を実装しました。テストは通っています。'
+        self.assertEqual(language.drift(reply, ('Latin',))[0], 'Kana', 'against Latin it is still the drift')
+        self.assertIsNone(language.drift(reply, ('Han', 'Kana')), 'and not a drift against its owner')
+        # Chinese goals are not renamed by it: their prose has no kana
+        for zh in ('修复登录接口的 bug', '更新设计文档', '整理依赖关系', '给 CLI 加一个 --json 选项'):
+            self.assertEqual(language.derive([zh])['name'], 'Chinese', zh)
+        # the cost this fix removes, pinned the other way now: `修复 docs 里的テスト` is 4 Han and 3 KATAKANA
+        # with no hiragana — a borrowed term, not Japanese prose — so the goal stays Chinese
+        self.assertEqual(language.derive(['修复 docs 里的テスト'])['name'], 'Chinese',
+                         'an unquoted KATAKANA term is a loanword, not the owner writing Japanese')
+        # the split inside the pool, spelled out: same "Kana present", two answers
+        self.assertEqual(language._written('修复 docs 里的テスト'), ({'Han': 4, 'Latin': 4, 'Kana': 3}, 11, 0),
+                         'katakana only: not one hiragana in the pool')
+        self.assertEqual(language._written('国際化対応を実装'), ({'Han': 7, 'Kana': 1}, 8, 1),
+                         'one hiragana particle is Japanese grammar')
+        # a goal written entirely in katakana is still Japanese: no Han prose to be Chinese around
+        self.assertEqual(language.derive(['テストをなおして'])['name'], 'Japanese', 'katakana terms, hiragana grammar')
+        # the shape a term actually arrives in, a quotation, stays out of the census
+        self.assertEqual(language.derive(['把 docs 里的「テスト」这一节改掉'])['name'], 'Chinese',
+                         'a quoted kana term is a citation, not the owner\'s prose')
+        # the limit that no kana rule can fix: a goal of kanji only is the same letters as Chinese, so it
+        # still names Chinese and `--to Japanese` is the answer for that owner
+        self.assertEqual(language.derive(['認証処理不具合修正'])['name'], 'Chinese',
+                         'kanji only is Chinese by its letters: the documented limit, not a defect')
+        # and the cost that remains, pinned: an unquoted HIRAGANA word is the one kana shape a Chinese goal
+        # cannot carry, because hiragana is Japanese grammar and not a loanword's script
+        self.assertEqual(language.derive(['修复 ひらがな 这一节'])['name'], 'Japanese',
+                         'an unquoted hiragana word still reads as Japanese prose: the documented cost')
+
+    def test_a_quotation_in_the_owner_s_own_script_stays_in_the_census(self):
+        # `_strip_quoted` dropped every same-line span of >=3 units regardless of script, so
+        # an English owner's reply that quotes a long English passage and then writes one Chinese sentence
+        # censused as Han 1.0 with own 0 -- a drift the owner never wrote. The review's rule ("strip a span only
+        # when its dominant script differs from the surrounding prose") does not fix its own example: the
+        # surrounding prose there IS the Chinese sentence, so the English span still differs from it. The owner's
+        # scripts are the reference instead: a span in the owner's own script is the owner's words in quotes.
+        from caminus.ember.resident import language
+        en = ('user asked about the server migration plan and confirmed the rollback window together')
+        zh = '\u73b0\u5728\u6211\u9700\u8981\u5148\u67e5\u770b\u4e00\u4e0b\u65e5\u5fd7\u786e\u8ba4\u62a5\u9519'
+        reply = '"%s" %s' % (en, zh)
+        # the defect, pinned: without the owner's scripts the quotation is stripped and the census is all Han
+        self.assertEqual(language.units(reply), ({'Han': 16}, 16), 'the pre-fix census, pinned')
+        # told the owner's scripts, the quotation is the owner's own words and stays in the census
+        self.assertEqual(language.units(reply, ('Latin',)), ({'Latin': 13, 'Han': 16}, 29),
+                         'a quotation in the owner\'s script is not a citation')
+        hit = language.drift_detail(reply, ('Latin',))
+        self.assertEqual((hit['own'], hit['total']), (13, 29),
+                         'the owner has units in a reply that quotes them: not a whole-reply drift')
+        # and a quotation in ANOTHER script is still a citation, in every form (that rule must not regress)
+        han = '\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR\u3002'
+        for q in ('"%s"' % han, '\u201c%s\u201d' % han, '\u300c%s\u300d' % han, '\u00ab%s\u00bb' % han):
+            self.assertIsNone(language.drift('He said %s and opened it.' % q, ('Latin',)),
+                              'a foreign quotation is still a citation: %s' % q)
+        # and a Han owner quoting Han is the owner's own word too
+        self.assertIn('Han', language.units('He said "%s"' % han, ('Han',))[0])
+
+    def test_a_name_s_word_split_reads_every_letter_not_only_ascii(self):
+        # `_known` split the name with `[a-z]+`, so an accented or non-Latin word was
+        # invisible: `_known('Français')` and `_known('Español')` both returned () and the fallback censused the
+        # name's own letters. A Unicode word pattern keeps each word whole, so a table word inside a mixed
+        # spelling is found again.
+        from caminus.ember.resident import language
+        self.assertEqual(language._known('\u4e2d\u6587'), ('Han',), 'a table word of no ASCII letters')
+        self.assertEqual(language._known('Espa\u00f1ol \u4e2d\u6587'), ('Han',),
+                         'the CJK word is read beside an accented one')
+        self.assertEqual(language._known('\u4e2d\u6587 Espa\u00f1ol'), ('Han',), 'in either order')
+        # the accented endonyms are not IN the table, so they still name no script -- and that is not new: the
+        # fallback still censuses their own Latin letters, which is the right script for them
+        self.assertEqual(language._known('Fran\u00e7ais'), ())
+        self.assertEqual(language.named('Fran\u00e7ais', 'config')['scripts'], ('Latin',),
+                         'an unknown name still censuses the script its letters are written in')
+        # a word is not matched by a fragment of it: the split must not find `zh` inside a longer word
+        self.assertEqual(language._known('Zhuang'), (), 'a word containing a code is not the code')
+
+    def test_a_third_script_majority_is_not_pooled_into_han_and_kana(self):
+        # `_pooled` pooled Han+Kana whenever the pool merely tied or beat the largest
+        # single script, so two minorities outvoted a third script's plurality: `{'Han':6,'Kana':5,'Cyrillic':10}`
+        # named Han a corpus whose largest single script is Cyrillic. The pool names a language only when it
+        # CONTAINS the largest single script, which is the Japanese case (Han or Kana is itself the largest) and
+        # cannot be assembled from two minorities.
+        from caminus.ember.resident import language
+        self.assertEqual(language._pooled({'Han': 6, 'Kana': 5, 'Cyrillic': 10}, 21, 0),
+                         ('Cyrillic', 10 / 21), 'the largest single script wins, not the assembled pool')
+        # a Han/Kana tie is still the Japanese case: both scripts of the pool are the owner's, and `max` picks
+        # the first of the tied keys, which is Han, so the pool is named by `_hiragana` as usual
+        self.assertEqual(language._pooled({'Han': 5, 'Kana': 5}, 10, 0), ('Kana', 1.0),
+                         'a pool tie inside Han+Kana is not a third script')
+        self.assertEqual(language._pooled({'Han': 5, 'Kana': 5}, 10, 3), ('Kana', 1.0))
+        # the Japanese cases still pool: Han is the largest, or Kana is
+        self.assertEqual(language._pooled({'Han': 7, 'Kana': 1}, 8, 1), ('Kana', 1.0))
+        self.assertEqual(language._pooled({'Han': 6, 'Kana': 5}, 11, 0), ('Han', 11 / 11))
+        self.assertEqual(language._pooled({'Han': 15, 'Kana': 11}, 26, 0), ('Han', 1.0))
+
+    def test_a_chinese_goal_that_names_paths_and_a_branch_still_names_chinese(self):
+        #(b): `letters` counted every Latin letter, so a Chinese goal that names a test file and
+        # `ember-next` without backticks was Han 15 against Latin 33, `derive` returned None, and each correct
+        # Chinese reply was nudged back to the default. A path, a module or a branch name is a term, not the
+        # owner's prose: `_written` leaves its Latin letters out of the census and only Latin (`修复` next to a
+        # path still counts, and a spaceless script has no letters to mistake for an identifier).
+        from caminus.ember.resident import language
+        zh=('\u4fee\u590d tests/ember/test_resident.py \u91cc\u5931\u8d25\u7684\u6d4b\u8bd5\uff0c'
+            '\u7136\u540e\u63a8\u9001\u5230 ember-next \u5206\u652f\u3002')
+        reply='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        self.assertEqual(language.letters(zh),({'Han':15,'Latin':33},48),'the letters alone read the paths')
+        self.assertEqual(language._written(zh),({'Han':15},15,0),'the identifiers are not the owner\'s prose')
+        self.assertEqual(language.derive([zh])['name'],'Chinese')
+        self.assertEqual(language.derive([zh]*3)['name'],'Chinese','three such goals used to be Latin-majority')
+        # the pre-fix consequence, pinned: an owner the codon read as Latin was nudged on this correct reply.
+        # The share is the clause's, not 1.0: the `(base ember-next)` parenthetical is Latin and `PR` is a term.
+        hit=language.drift(reply,('Latin',))
+        self.assertEqual(hit[0],'Han','a correct Chinese reply was the drift')
+        self.assertGreaterEqual(hit[1],.5,'a clause mostly in the owner\'s borrowed script is the drift')
+        self.assertIsNone(language.drift(reply,('Han',)),'a correct Chinese reply is not a drift')
+        # the same discount must not name a language from an English goal that only names identifiers: it has too
+        # few units, and Latin names no language anyway
+        self.assertEqual(language._written('tests/ember/test_resident.py ember-next'),({},0,0))
+        self.assertIsNone(language.derive(['Please fix tests/ember/test_resident.py and push it.']),
+                          'an English goal around a path is still a Latin corpus')
+        # a spaceless script inside an identifier-shaped token is still the owner's word
+        self.assertEqual(language._written('wrk-390 \u4fee\u590d'),({'Han':2},2,0))
+        # the cost the docstring names, pinned so it is a decision and not a surprise. A
+        # hyphenated English word is shaped exactly like `ember-next` -- lowercase words joined by hyphens -- so
+        # no rule can discount the second and keep the first; `_identifier` sees the same token either way. The
+        # Latin in `well-known` therefore leaves the census, and what it can move is the answered direction: the
+        # spaces around it make the token's own script the only one counted, never a third script.
+        self.assertTrue(language._identifier('ember-next') and language._identifier('well-known'),
+                        'a branch name and a hyphenated word are one shape: no rule separates them')
+        self.assertEqual(language._written('\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898'),
+                         ({'Han':7},7,0), 'the hyphenated word leaves the census with the identifier it is shaped like')
+        self.assertEqual(language._written('\u4fee\u590d\u8fd9\u4e2a well known \u7684\u95ee\u9898'),
+                         ({'Han':7,'Latin':9},16,0), 'the space puts it back: the cost is the hyphen alone')
+        # and the effect is one-directional: the discount only ever removes LATIN units, so it cannot lower the
+        # share of a non-Latin script or name one that is not already the largest. It can therefore only name
+        # the owner's language where spelling the word out would derive nothing -- never a different language.
+        zh='\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898\u7136\u540e\u63a8\u9001\u5206\u652f'
+        self.assertEqual(language.derive([zh])['name'],'Chinese',
+                         'the hyphenated word leaves, Han is all of the census')
+        self.assertIsNone(language.derive([zh.replace(' well-known ',' well known ')]),
+                          'spelled out, Han is 13 of 22 and no script reaches DERIVE_SHARE: the default stands')
+        # a third script is never produced by the discount: it only ever removes LATIN units, so every other
+        # script's count is the same with the hyphen and without it, and only Latin's share can fall
+        zh='\u4fee\u590d\u8fd9\u4e2a well-known \u7684\u95ee\u9898\u7136\u540e\u63a8\u9001\u5206\u652f'
+        hyphen=language._written(zh)[0]; spaced=language._written(zh.replace(' well-known ',' well known '))[0]
+        self.assertEqual((hyphen['Han'], spaced['Han']), (13, 13),
+                         'the Han census is identical: the discount takes Latin units and nothing else')
+        self.assertEqual((hyphen.get('Latin', 0), spaced.get('Latin', 0)), (0, 9))
+
+    def test_a_language_named_by_its_word_or_its_iso_code_censuses_its_script(self):
+        # `named` looked the name up exactly, so `Simplified Chinese`, `Chinese (Simplified)`,
+        # `zh-CN`, `zh` and `ja` were unknown and fell back to their own Latin letters: a session set up with any
+        # of them censused Latin and held every correct Chinese reply as a drift. The language word inside the
+        # name and an ISO 639 code both name the script now; a name whose letters name no script still falls back
+        # to its spelling (Pali, Runic), which is the same shape and is pinned below.
+        from caminus.ember.resident import language
+        for name in ('Simplified Chinese','Chinese (Simplified)','Traditional Chinese','zh-CN','zh','zh_TW',
+                     'zh-Hans'):
+            who=language.named(name,'config')
+            self.assertEqual(who['scripts'],('Han',),'%s names Han' % name)
+            self.assertEqual(language.census_of(name),'table','%s is read from the table' % name)
+        self.assertEqual(language.named('ja','config')['scripts'],('Han','Kana'),'a code names both Japanese scripts')
+        # the fix's consequence: a correct Chinese reply to a `Simplified Chinese` session is not a drift
+        reply='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        self.assertIsNone(language.drift(reply,language.named('Simplified Chinese','config')['scripts']))
+        self.assertEqual(language.drift(reply,('Latin',))[0],'Han','the pre-fix census, pinned')
+        # and the CLI writes the setting the owner typed, with the scripts it resolves to
+        out=self.cmd('language',['--to','zh-CN'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('zh-CN',['Han'],True))
+        self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'zh-CN',
+                         'the setting is the name the owner gave, not the table\'s word')
+        # unchanged: a configured name the table does not know is read from its own spelling, a derived one is not
+        self.assertEqual(language.named('Pali','config')['scripts'],('Latin',))
+        self.assertEqual(language.named('Pali','derived')['scripts'],())
+        self.assertEqual(language.named('\u092a\u093e\u0932\u0940','config')['scripts'],('Devanagari',))
+        self.assertEqual(language.named('\u16a0\u16a2\u16a6\u16a8','config')['scripts'],())
+
+    def test_a_latin_goal_pins_the_session_against_a_later_one_in_another_script(self):
+        # a Latin prefix returned None and the loop went on, so any of the first eight goals
+        # could rename a Latin-script session. `derive(['Fix the build please', 'Translate this into English:
+        # ...'])` returned Russian, the cached prompt flipped and every English reply was nudged toward Russian.
+        # A decisively Latin prefix is an answer - the documented default - and stops the read, the same
+        # first-decisive-prefix rule the other direction already had.
+        from caminus.ember.resident import language
+        en='Fix the build please'
+        ru=('\u041f\u0440\u0438\u0432\u0435\u0442, \u043c\u0438\u0440. \u042d\u0442\u043e \u0442\u0435\u0441\u0442 '
+            '\u043d\u0430 \u0440\u0443\u0441\u0441\u043a\u043e\u043c \u044f\u0437\u044b\u043a\u0435.')
+        self.assertEqual(language.derive([ru])['name'],'Russian','a Cyrillic corpus still names Russian')
+        self.assertIsNone(language.derive([en,ru]),'the English prefix pins the session: no rename by a later goal')
+        self.assertIsNone(language.derive([en,'Translate this into English: '+ru]))
+        self.assertEqual(language.derive([ru,en])['name'],'Russian','the FIRST decisive prefix still names it')
+        # and a prefix with too few units is not decisive either way: it cannot rename, and it does not pin
+        self.assertIsNone(language.derive(['ok']))
+        self.assertEqual(language.derive(['ok',ru])['name'],'Russian','`ok` is no prefix to decide on')
+        # the consequence pinned above: an English reply to a pinned English session is no drift
+        self.assertIsNone(language.drift('I opened the pull request and pushed the branch.',('Latin',)))
+
+    def test_free_time_goals_are_not_the_owners_words_when_the_language_is_derived(self):
+        # `_GOALS` had no `kind` filter, so a free or dream goal - whose text the harness
+        # writes, and whose INVITATION is about 1,644 Latin letters - was read as the owner's goals. A stretch
+        # queued before the owner's first goal left a Chinese owner on the default for the rest of the window.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('Free time. Nobody needs anything from you right now; this time is yours. Settle in '
+                             'first: see what changed on this machine since you last looked, and read your journal '
+                             'and your notes. Then follow whatever interests you.',kind='free')
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese',
+                             'the owner\'s one work goal names the session, the stretch does not outvote it')
+            rt.store.enqueue('A dream pass at 03:00: read the journal and consolidate the notes.',kind='dream')
+            self.assertEqual(language.owner(rt)['name'],'Chinese','nor does a dream goal rename it')
+        finally:
+            rt.mail.close();rt.store.close()
+        # a home whose only goals are stretches has no owner's words at all: the default, not the harness's
+        freeonly=self.home/'freeonly'
+        st=Store(freeonly)
+        try:
+            st.enqueue('Free time. Nobody needs anything from you right now; this time is yours.',kind='free')
+        finally:
+            st.close()
+        who=language.from_home(freeonly)
+        self.assertEqual((who['name'],who['source']),('English','default'),
+                         'a stretch is the harness writing, not the owner')
+
+    def test_a_database_before_the_kind_column_still_derives_a_language(self):
+        # the other side: `from_home` opens the store read-only and cannot migrate it, so a
+        # home written before `goals.kind` existed would raise on the filtered query and every session of it
+        # would keep the default. `_window` falls back to every goal there, which is what the code read before
+        # the filter, and the next writable open adds the column.
+        import sqlite3
+        from caminus.ember.resident import language
+        old=self.home/'old';old.mkdir()
+        db=sqlite3.connect(old/'agent.sqlite3')
+        try:
+            db.executescript("CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, created REAL);")
+            db.execute('INSERT INTO goals VALUES(?,?,?)',
+                       ('g1','\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                        '\u7136\u540e\u5f00 PR\u3002',1.0))
+            db.commit()
+        finally:
+            db.close()
+        self.assertEqual(language.from_home(old)['name'],'Chinese','an old database is read, not refused')
+        # and the next writable open migrates it, after which the same read goes through the filter
+        st=Store(old)
+        try:
+            self.assertEqual(language.from_home(old)['name'],'Chinese','the migrated database reads the same answer')
+        finally:
+            st.close()
+        # a database that is broken in another way is not an old one: the fallback catches only a missing
+        # `kind` column, so a store that cannot be read raises for the caller instead of deriving a language
+        # from the unfiltered query and holding it for the whole session.
+        broken=sqlite3.connect(':memory:')
+        try:
+            self.assertRaises(sqlite3.OperationalError,language._window,broken)   # no `goals` table at all
+            broken.execute('CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, created REAL, kind TEXT)')
+            broken.execute('INSERT INTO goals VALUES(?,?,?,?)',('g1','fix it',1.0,'work'))
+            self.assertEqual([r[0] for r in language._window(broken)],['g1'],
+                             'a current database reads through the filter and never falls back')
+        finally:
+            broken.close()
+
+    def test_a_request_answer_is_the_humans_and_an_expiry_is_the_harnesss(self):
+        # The answer-to-a-request row was filed `source='harness'` for every outcome, which was wrong for the one
+        # outcome that matters: the owner answering. `judge.evidence` dropped it from HUMAN STEERS and
+        # `_restate_goal` restated "dev, not main" under "not words your human said", so after a compaction the
+        # constraint was gone and the finish judge never saw it (#390 review, Opus P2). The owner's answer is the
+        # human speaking now (`source='human'`, the same label a steer the owner sends gets); a request the
+        # runtime withdrew for silence (`by: timeout`) is still the loop's own note. The restate loop also names
+        # the default kind in the same tuple as the label, so the cases cannot drift apart.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            rt.store.add_steer(gid,'please use tabs',kind='',source='')
+            rt.store.add_steer(gid,'Reply in '+REPLY_LANGUAGE+'.',kind='',source='harness')
+            res=self.bridge/'res';res.mkdir(parents=True,exist_ok=True)
+            answered,expired='r-answer-1','r-answer-2'
+            (res/(answered+'.json')).write_text(json.dumps(dict(id=answered,decision='answered',
+                                                                answer='dev, not main')))
+            for rid in (answered,expired):
+                rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',
+                                    (gid,'bridge',json.dumps(dict(name='ask_user',rid=rid,action='a'+rid,
+                                                                  args=dict(question='Which branch?')))))
+            rt.poll_requests(gid)
+            rows={r['text'].split(']')[0].lstrip('['):r['source'] for r in
+                  rt.store.db.execute('SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,))}
+            self.assertIn('answer to your question '+answered,rows)
+            self.assertEqual(rows['answer to your question '+answered],'human',
+                             'the owner answering is the human speaking')
+            # the unanswered one took its quiet branch (`_bridge` returned it, nothing filed): drive the road the
+            # expiry actually takes, the row `poll_requests` writes when `_bridge` says `by: timeout`
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                (gid,'[answer to your question %s] {}' % expired,'nudge','harness'))
+            # `judge.evidence` reads applied steers, not inbox rows: move them the way `_tick` does
+            for r in list(rt.store.db.execute('SELECT id,text,kind,source FROM inbox WHERE goal=? AND consumed=0 '
+                                              'ORDER BY id', (gid,))):
+                rt.store.add_steer(gid, r['text'], r['kind'], r['source'])
+                rt.store.db.execute('UPDATE inbox SET consumed=1 WHERE id=?', (r['id'],))
+            out=rt._restate_goal(gid,[])[-1]['content']
+            human,_,notes=out.partition('[harness notes,')
+            self.assertIn('[steer #1] please use tabs',human,'a steer with no kind is labelled `steer`')
+            self.assertNotIn('Reply in '+REPLY_LANGUAGE,human)
+            self.assertIn('answer to your question '+answered,human,
+                          "the owner's answer is restated as theirs, not as the harness's")
+            self.assertIn('dev, not main',human)
+            self.assertIn('[nudge from the harness #2] Reply in '+REPLY_LANGUAGE,notes,
+                          'a harness note with no kind is labelled `nudge from the harness`')
+            self.assertIn('answer to your question '+expired,notes)
+            from caminus.ember.resident import judge
+            brief=judge.evidence(rt,gid,'done','')
+            self.assertIn('dev, not main',brief,'the finish judge sees the answer as a human steer')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_chinese_owners_reply_with_english_terms_is_not_a_drift(self):
+        # a reply in a spaceless script borrows Latin terms inside its own clauses (git push, pytest paths,
+        # gh commands): those are terms, not the reply switching language, and counting them nudged a correct
+        # Chinese reply back to Chinese. A clause that is in another script entirely is still a drift.
+        from caminus.ember.resident import language
+        zh=('\u8bf7\u8fd0\u884c pytest tests/ember/test_resident.py\uff0c\u7136\u540e\u7528 git push origin '
+            'pr-390 \u63a8\u9001\u5206\u652f\uff0c\u518d\u7528 gh pr create --base ember-next\u3002')
+        self.assertIsNone(language.drift(zh,('Han',)),'English terms inside Chinese clauses are not a drift')
+        self.assertEqual(language.drift('I pushed the branch and opened the pull request against ember-next, '
+                                        'please review it.',('Han',))[0],'Latin','an English reply still drifts')
+        # dropping every Latin run of every clause that carries one Han unit went too far. An
+        # English reply with one Han term per clause is English, not Han, and was measured as a Han reply with
+        # no drift at all. The clause decides: Latin that out-measures the owner's script in its own clause is
+        # that clause's language. The Chinese shapes above stay held, which the assertions above pin.
+        drifted='We pushed \u5206\u652f the branch. The pull \u8bf7\u6c42 request is open. Please \u5ba1\u67e5 ' \
+                'review it, thanks.'
+        self.assertEqual(language.drift(drifted,('Han',)),('Latin',0.6842105263157895),
+                         'a mostly-English reply is English however many Han terms it quotes')
+        for held in ('\u6211\u6539\u4e86 cli.py \u548c runtime.py \u4e24\u4e2a\u6587\u4ef6\uff0c'
+                     'pytest \u5168\u8fc7\u4e86\uff0c\u73b0\u5728\u7b49 CI\u3002',
+                     '\u8fd9\u4e2a\u95ee\u9898\u5728 https://github.com/jdominick05/caminus/pull/390 '
+                     '\u91cc\uff0c\u5df2\u7ecf\u4fee\u4e86\u3002'):
+            self.assertIsNone(language.drift(held,('Han',)),
+                              'a Chinese clause with more Han than Latin still borrows its terms: %s' % held)
+        # the reverse shape cannot come up: `_without_borrowed` runs only for a spaceless
+        # owner's script, so an English owner's reply is measured as written and a Latin run is never dropped.
+        english_owner='The \u6f22\u5b57 policy is complex. Each \u5b57 clause carries a glyph.'
+        self.assertIsNone(language.drift(english_owner,('Latin',)),
+                          'a Latin owner is measured as written: this reply is 8 Latin of 10 units')
+
+    def test_a_short_reply_entirely_in_another_script_is_still_a_drift(self):
+        # MIN_UNITS was the floor for both shapes, so a reply with no unit in the owner's script at all
+        # ("好的。完成了。" is 5 units) was never an event or a nudge, however many arrived. A whole reply in
+        # another script is that language from WHOLE_MIN_UNITS on; the 6-unit floor still holds the mixed shape,
+        # where a word or a path in another script is not a language.
+        from caminus.ember.resident import language
+        self.assertEqual(language.units('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002')[1],5,'five Han units')
+        self.assertEqual(language.drift('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002',('Latin',)),('Han',1.0),
+                         'a short reply entirely in another script is a drift')
+        self.assertIsNone(language.drift('\u6587\u4ef6',('Latin',)),
+                          'a bare two-character path is a fragment, not a reply')
+        self.assertEqual(language.drift('\u6587\u4ef6\u5728',('Latin',)),('Han',1.0),
+                         'a reply of three units and none of the owner\'s is a drift')
+        self.assertIsNone(language.drift('\u597d',('Latin',)),'one unit cannot name a language')
+        self.assertIsNone(language.drift('ok \u6587\u4ef6',('Latin',)),
+                          'a short reply that also has the owner\'s units keeps the 6-unit floor')
+        self.assertIsNone(language.drift('```\n\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002\n```',('Latin',)),
+                          'a fenced block is still not prose')
+
+    def test_the_floor_decision_reads_the_owners_own_units_not_the_total(self):
+        # the mixed-shape floor tested the reply's total, so a mostly-Chinese reply whose only
+        # owner-script units were ONE borrowed token ("文件在 ok": three Han and one `ok`) passed both floors and
+        # was never held. The decision is on the owner's own units: 0 or 1 -> the whole-reply floor, 2+ -> the
+        # mixed floor. The table pins the verdict for each shape so a later edit cannot regroup the rule.
+        from caminus.ember.resident import language
+        cases = [
+            # (reply, owner scripts, expected, why)
+            ('\u6587\u4ef6', ('Latin',), None, 'two units, a fragment, under the whole floor'),
+            ('\u597d', ('Latin',), None, 'one unit cannot name a language'),
+            ('\u6587\u4ef6\u5728', ('Latin',), ('Han', 1.0), 'three units, none the owner\'s: whole floor met'),
+            ('\u597d\u7684\u3002\u5b8c\u6210\u4e86\u3002', ('Latin',), ('Han', 1.0), 'five units, none the owner\'s'),
+            ('\u6587\u4ef6\u5728 ok', ('Latin',), ('Han', .75), 'one borrowed owner unit does not buy the mixed floor'),
+            ('ok \u6587\u4ef6', ('Latin',), None, 'two owner units are content: the mixed floor holds it'),
+            ('\u6587\u4ef6 missing', ('Latin',), None, 'two owner units, four units total: held'),
+            ('Is \u5df2\u5b8c\u6210 right?', ('Latin',), None, 'two owner units, five total: held'),
+            ('\u6587\u4ef6\u5728 is here now', ('Latin',), None, 'share is exactly .5: not a strict majority'),
+            ('ok \u597d\u7684', ('Latin',), None, 'share is exactly .5 even with one owner unit'),
+        ]
+        for text, scripts, expected, why in cases:
+            self.assertEqual(language.drift(text, scripts), expected, '%s: %r' % (why, text))
+        # the two shapes the earlier rounds fixed must survive this table
+        self.assertEqual(language.drift('\u597d\u7684\u3002\u8bf7\u68c0\u67e5 branch: pr-390-fix.', ('Latin',)),
+                         ('Han', .625), 'a short mixed reply with a borrowed clause is still a drift')
+        # the reverse direction: an English reply to a Chinese owner has none of the owner's units, so the
+        # whole-reply floor applies and it drifts; a one-word English reply is still under that floor
+        self.assertEqual(language.drift('I pushed the branch and opened the pull request, please review it.',
+                                        ('Han',)), ('Latin', 1.0),
+                         'an English reply to a Chinese owner is a drift')
+        self.assertIsNone(language.drift('ok', ('Han',)), 'one unit cannot name a language, either way')
+
+    def test_a_deleted_goal_does_not_leave_a_stale_language_cached(self):
+        # `owner` cached on COUNT(*) FROM goals, so deleting one goal and adding another kept the
+        # count while the first-8 window changed, and the cached language outlived the goals that produced it
+        # (`agent language` reads the window uncached and disagreed). The key is the window's own ids.
+        from caminus.ember.resident import language
+        rt = Runtime(self.home)
+        try:
+            en = 'Fix the failing push step and open the pull request against ember-next.'
+            for _ in range(7):
+                rt.store.enqueue(en)
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'], 'English',
+                             'seven Latin goals and one Chinese: the prefix names no language')
+            key = rt._language_owner[0]
+            self.assertEqual(len(key), 8, 'the cache key is the whole window, not its size')
+            ids = [r['id'] for r in rt.store.db.execute(
+                'SELECT id FROM goals ORDER BY created, id LIMIT 8')]
+            for gid in ids[:7]:                         # (replace seven, keep the count at eight)
+                rt.store.db.execute('DELETE FROM goals WHERE id=?', (gid,))
+            for _ in range(7):
+                rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                                 '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(rt.store.db.execute('SELECT COUNT(*) FROM goals').fetchone()[0], 8,
+                             'the goal count is unchanged: a count key cannot see this')
+            self.assertEqual(language.owner(rt)['name'], 'Chinese',
+                             'the window changed under the same count: re-derive, do not serve the cache')
+            self.assertEqual(language.from_home(self.home)['name'], 'Chinese',
+                             'the CLI agrees with the turn after the window changed')
+        finally:
+            rt.mail.close(); rt.store.close()
+
+    def test_a_nudge_is_not_forgotten_by_a_long_run_of_drifting_replies(self):
+        # the last nudged drift was found in a LIMIT 32 window of the newest drifts, so a goal that
+        # drifted 32 more times since its nudge lost it; `last` became None and `since` counted every assistant
+        # turn of the goal, which fired the next nudge early. The log is asked for the last nudged seq instead.
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            brain=dict(provider='fixture',model='fixture',effort='')
+            for _ in range(3):                                  # (the nudge below is turn 3 of this goal)
+                rt.store.event('assistant',dict(content='ok'),gid)
+            rt.store.event('language_drift',dict(script='Han',language='English',share=1.0,brain=brain,nudged=True),gid)
+            for _ in range(40):                                 # (more drifts than the old window held)
+                rt.store.event('language_drift',dict(script='Han',language='English',share=1.0,brain=brain,nudged=False),gid)
+            rt.store.event('assistant',dict(content='ok'),gid)  # (one turn since the real nudge)
+            self.assertEqual(language.check(rt,gid,zh),'','one turn after a nudge is not due, whatever came between')
+            for _ in range(2):                                  # (now DRIFT_EVERY turns have passed)
+                rt.store.event('assistant',dict(content='ok'),gid)
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'the cadence counts from the real nudge')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_brace_in_the_language_setting_reaches_the_prompt_literally(self):
+        # (could not be reproduced): str.format substitutes the value and does not parse it again, so a
+        # configured `{notakey}` is text in the prompt, not a KeyError on every turn. Pinned so a later second
+        # formatting pass over the rendered prompt cannot reintroduce it silently.
+        from caminus.ember.resident.prompt import render
+        for value in ('{notakey}', '{sim_head}', 'a{b}c}'):
+            text=render(str(self.home),sim=True,language=value,source='config')
+            self.assertIn('works in %s.' % value,text,'the setting reaches the prompt as written')
+            self.assertIn('## SIM: predict',text,'the SIM section is still filled by the one format pass')
+
+    def test_a_drift_on_the_reply_that_ends_the_goal_queues_no_nudge(self):
+        # `check` ran before the finish check, so a plain reply (no tool call) that ends the goal also
+        # queued a nudge for a turn that never comes. The drift is still an event; `nudged` stays false.
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            self.assertEqual(language.check(rt,gid,zh,due=False),'','no nudge for a turn that cannot come')
+            rows=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(rows),1,'the drift is still an event')
+            self.assertFalse(rows[0]['nudged'],'and it does not advance the cadence')
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'the next turn that comes is nudged')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_plain_reply_that_finishes_the_goal_queues_no_nudge_without_loop_gates(self):
+        # (a regression from the `_plain_dispatch` refactor): `follows` started True and was only
+        # overwritten inside the loop-gated branch. With the loop gates off a plain reply finishes the goal, so a
+        # drifting one still queued a nudge, and the `_finish` on the same tick found an unconsumed inbox row and
+        # deferred the completion to a turn that never comes. The drift is an event, `nudged` is false, and the
+        # goal completes on this tick.
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            self.assertFalse(rt.loop_gates)
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            self.replies(dict(role='assistant',content=zh))
+            self.assertTrue(rt._tick(gid))
+            self.assertEqual(rt.store.goal(gid)['state'],'completed','the plain reply finished the goal')
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(drifts),1)
+            self.assertFalse(drifts[0]['nudged'],'no turn follows the reply, so the drift is not nudged')
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                'SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))],[],'no nudge is left to defer the finish')
+            self.assertFalse(any(e['kind']=='completion_deferred' and e['goal']==gid for e in rt.store.events()))
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_loop_gated_plain_reply_is_nudged_because_a_turn_follows_it(self):
+        # `due=bool(reply.get('tool_calls'))` assumed a plain reply ends the goal. A goal whose loop
+        # gates are on keeps running after one (`_plain_reply` nudges it back to work), so a drifting plain reply
+        # left `nudged=False`: the nudge came one turn late and the cadence counted from the wrong turn. `due` now
+        # follows `_plain_reply`'s own dispatch, and only a reply that really ends the goal is left unnudged.
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            rt.loop_gates=True
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            self.replies(dict(role='assistant',content=zh))
+            self.assertTrue(rt._tick(gid))
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(drifts),1)
+            self.assertTrue(drifts[0]['nudged'],'a plain reply that leaves a turn is nudged')
+            rows=[r[0] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))]
+            self.assertTrue(any('Reply in '+REPLY_LANGUAGE in t for t in rows),'the nudge is queued for that turn')
+            self.assertNotIn(rt.store.goal(gid)['state'],('completed','paused'),'the goal kept running')
+            self.assertTrue(rt._plain_dispatch(gid)[1],'the first plain reply leaves a turn behind')
+            # the shapes `_plain_reply` branches on decide `due`; a separate goal so its events do not overlap
+            g2=rt.store.enqueue('Second goal.')
+            rt.plain_replies[g2]=2
+            self.assertFalse(rt._plain_dispatch(g2)[1],'the third plain reply in a row pauses the goal: no turn follows')
+            rt.plain_replies.pop(g2)
+            rt.store.event('finished',{},g2)
+            rt.store.event('goal_continued',{},g2)
+            rt.store.event('assistant',dict(content='ok'),g2)
+            self.assertTrue(rt._plain_dispatch(g2)[1],'a reopened goal is prompted for one more turn')
+            rt.__dict__.setdefault('_reopen_prompted',set()).add(g2)
+            self.assertFalse(rt._plain_dispatch(g2)[1],'its second plain reply completes the goal: no turn')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_drifting_reply_that_schedules_is_not_nudged_awake(self):
+        # a drift nudge is an unconsumed inbox row, and `agenda.wake_due` wakes a parked
+        # goal on any such row (`early = ... inbox WHERE consumed=0`). A drifting reply that calls `schedule`
+        # therefore woke the goal on its own nudge instead of parking it: `woke {early: true}` and a paid turn
+        # where it had asked to sleep. `follows` withholds the nudge for that reply as it does for `finish`: the
+        # drift is still an event, and the nudge rides the wake-up turn it was meant to hold.
+        from caminus.ember.resident.runtime import _calls_schedule
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        for calls in ([dict(id='c6',type='function',function=dict(name='schedule',arguments='{}'))],   # OpenAI shape
+                      [dict(name='schedule',arguments='{}')],                                          # flat, hand-built
+                      None):
+            self.assertEqual(_calls_schedule(calls),bool(calls),calls)
+        self.assertFalse(_calls_schedule([dict(id='c7',function=dict(name='finish',arguments='{}'))]))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            turn=call('schedule',dict(after_minutes=10,note='check the build log'))
+            turn['content']=zh
+            self.replies(turn)
+            self.assertTrue(rt._tick(gid),'the reply was taken')
+            self.assertTrue(rt._tick(gid),'the schedule action ran')
+            self.assertIsNotNone(rt.store.goal(gid)['wake_at'],'the goal parked itself')
+            self.assertFalse(rt._tick(gid),'a parked goal takes no turn')
+            self.assertFalse(any(e['kind']=='woke' and e['data']['early'] for e in rt.store.events()),
+                             'the nudge did not wake it early')
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                'SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))],[],'no harness nudge waits in the inbox')
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(drifts),1,'the drift is still an event')
+            self.assertFalse(drifts[0]['nudged'],'and no nudge was queued for a parked goal')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_store_error_during_the_drift_check_loses_the_event_not_the_turn(self):
+        # check ran three event queries and the insert with no guard, after the reply was already
+        # recorded and before the inbox write, so a locked db or a schema drift raised out of runtime._tick and the
+        # turn died mid-tool-call. owner() already treats sqlite3.Error as tolerable; check() now does too: the
+        # event is lost for that turn and the next one detects the drift again, which beats a dead turn.
+        import sqlite3
+        import types
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        real=rt.store
+        def boom(*a,**k):
+            raise sqlite3.Error('database is locked')
+        try:
+            gid=real.enqueue('Open the pull request against ember-next.')
+            rt.store=types.SimpleNamespace(db=types.SimpleNamespace(execute=boom),event=boom)
+            # a failed read or insert is still no exception, and the first one is no lost nudge either: the
+            # cadence is unknowable, but the drift is real and the caller writes the inbox row itself
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'a locked store is still a nudge')
+            rt.store=types.SimpleNamespace(db=real.db,event=boom)   # (the queries read, the insert is refused)
+            # inside the interval a second failure is suppressed: the store may stay locked for a hundred
+            # replies, and the same note every one of them spent a turn each (backoff below)
+            self.assertEqual(language.check(rt,gid,zh),'',
+                             'a second failure in the interval does not nudge again')
+            rt.store=real
+            self.assertEqual([r[0] for r in real.db.execute(
+                "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
+                'neither failed call wrote an event')
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),
+                          'the next turn with a working store detects the drift again')
+            self.assertIsNone(rt.__dict__.get('_drift_error_nudge',{}).get(gid),
+                              'the log took an event, so it is the cadence again')
+        finally:
+            rt.store=real
+            rt.mail.close();rt.store.close()
+
+    def test_a_store_error_during_the_drift_check_is_recorded_not_only_swallowed(self):
+        # the cadence query and the drift write sat in one `except sqlite3.Error: return ''`, so a
+        # locked store lost the event with no trace and the per-brain drift rate -- the number this check is
+        # measured by -- under-reported silently. The failure is now its own event, best effort: when the store is
+        # what failed, the record fails the same way and is lost, and that is still no second exception.
+        # `return ''` also lost the NUDGE the turn was due for, and the retry path only comes
+        # back after another DRIFT_EVERY assistant turns. The cadence read is the thing that failed; the drift
+        # itself was already measured, so a due turn gets the nudge anyway and the caller writes the inbox row in
+        # its own transaction. The event is still lost (no store), which is the best effort a record can make.
+        import sqlite3
+        import types
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        real=rt.store
+        def boom(*a,**k):
+            raise sqlite3.Error('database is locked')
+        try:
+            gid=real.enqueue('Open the pull request against ember-next.')
+            rt.store=types.SimpleNamespace(db=types.SimpleNamespace(execute=boom),event=real.event)
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),
+                          'a locked store is still no exception, and no lost nudge either')
+            errs=[json.loads(r[0]) for r in real.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='drift_check_error'",(gid,))]
+            self.assertEqual(len(errs),1,'the lost drift is recorded, not only swallowed')
+            self.assertIn('database is locked',errs[0]['error'])
+            self.assertEqual(errs[0]['script'],'Han','the record says what the drift was')
+            rt.store=real
+            self.assertEqual([r[0] for r in real.db.execute(
+                "SELECT COUNT(*) FROM events WHERE goal=? AND kind='language_drift'",(gid,))],[0],
+                'no drift event was invented')
+        finally:
+            rt.store=real
+            rt.mail.close();rt.store.close()
+
+    def test_a_store_that_stays_locked_nudges_on_the_interval_not_on_every_reply(self):
+        # The drift check treats an unreadable store as "cadence unknowable, so nudge the due turn": a lost nudge
+        # is the silent failure the check exists to prevent. But a store that stays locked (a long holder, a
+        # damaged file) then nudges on every drifting reply, and the same one-line note spends a turn each time.
+        # The count of consecutive failures has to live in the process, because the log is what is failing. The
+        # first failure still nudges, then every DRIFT_EVERY-th, the interval the readable log gives; the first
+        # event the log accepts clears the count, so a recovered store is back on the log's own cadence.
+        import sqlite3
+        import types
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        real=rt.store
+        def boom(*a,**k):
+            raise sqlite3.Error('database is locked')
+        try:
+            gid=real.enqueue('Open the pull request against ember-next.')
+            # the reads work, the two writes (the drift event and its error record) are refused: the shape a
+            # locked store has in WAL mode, where a reader keeps reading while the writer holds the lock
+            rt.store=types.SimpleNamespace(db=real.db,event=boom)
+            got=['nudge' if language.check(rt,gid,zh) else 'quiet' for _ in range(2*language.DRIFT_EVERY)]
+            self.assertEqual(got,['nudge']+['quiet']*(language.DRIFT_EVERY-1)+['nudge']+['quiet']*(language.DRIFT_EVERY-1),
+                             'one nudge per interval while the store refuses the write, not one per reply')
+            self.assertEqual(rt.__dict__['_drift_error_nudge'][gid],2*language.DRIFT_EVERY,
+                             'the process kept count of the replies the failing store could not record')
+            rt.store=real
+            # the log has no `nudged` drift at all (the failing store wrote none), so its own cadence says due:
+            # the answer now comes from the log, not from the count the failures left behind
+            self.assertTrue(language.check(rt,gid,zh),
+                            'the recovered store answers from its log, and no nudged drift is recorded there yet')
+            self.assertNotIn(gid,rt.__dict__['_drift_error_nudge'],
+                             'the count is gone, not left to suppress the next due nudge')
+            rt.store=types.SimpleNamespace(db=real.db,event=boom)
+            self.assertTrue(language.check(rt,gid,zh),
+                            'a new run of failures nudges at once: the count restarted')
+        finally:
+            rt.store=real
+            rt.mail.close();rt.store.close()
+
+    def test_the_plain_dispatch_and_the_language_check_are_one_predicate(self):
+        # `_plain_continues` copied `_plain_reply`'s branches, so a later change to one could leave
+        # the other saying a turn comes when none does -- and the nudge it queues would defer the `_finish` on the
+        # same tick. They are one function now: `_plain_reply` dispatches on what `_plain_dispatch` returns. A copy
+        # could not follow a patched dispatch; this asserts the single predicate by moving it.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('A goal whose reply is plain.')
+            rt._plain_dispatch=lambda g: ('asked', False, 0)      # (the branch `_answering` would not pick here)
+            self.assertTrue(rt._plain_reply(gid))
+            last=rt.store.goal(gid)['messages'][-1]['content']
+            self.assertIn('Carry on with the goal',last,'`_plain_reply` took the branch the dispatch named')
+            kinds=[r[0] for r in rt.store.db.execute(
+                "SELECT kind FROM events WHERE goal=? AND kind='plain_answer'",(gid,))]
+            self.assertEqual(kinds,['plain_answer'])
+            # the count is the dispatch's too: a patched count of 3 pauses, it is not recomputed from plain_replies
+            g2=rt.store.enqueue('A second goal.')
+            rt._plain_dispatch=lambda g: ('', False, 3)
+            self.assertTrue(rt._plain_reply(g2))
+            self.assertEqual(rt.store.goal(g2)['state'],'paused','the dispatch count reached PLAIN_TEXT_LIMIT')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_the_tick_takes_the_drift_nudge_from_the_plain_dispatch_not_from_its_own_copy(self):
+        # `_tick` decided `due` itself and `_plain_reply` decided again in prose of its own; a
+        # branch added to one would leave the other saying a turn comes when none does, and the nudge queued for
+        # that turn defers the `_finish` on the same tick. `_tick` now reads `turn` from `_plain_dispatch`, the
+        # predicate `_plain_reply` dispatches on: this moves that predicate under `_tick` and asserts the nudge
+        # follows it, not a re-derivation.
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            rt.loop_gates=True
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            rt._plain_dispatch=lambda g: ('asked', False, 0)     # (a branch whose reply leaves no turn)
+            self.replies(dict(role='assistant',content=zh))
+            self.assertTrue(rt._tick(gid))
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(drifts),1,'the drift is an event whatever the branch')
+            self.assertFalse(drifts[0]['nudged'],'no turn follows the reply the dispatch named')
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                'SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))],[],
+                'no nudge is left for a turn that never comes')
+            g2=rt.store.enqueue('A second goal, whose reply leaves a turn.')
+            rt._plain_dispatch=lambda g: ('', True, 1)           # (a branch that does leave one)
+            self.replies(dict(role='assistant',content=zh))
+            self.assertTrue(rt._tick(g2))
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(g2,))]
+            self.assertEqual(len(drifts),1)
+            self.assertTrue(drifts[0]['nudged'],'the turn the dispatch named is the one nudged')
+            rows=[r[0] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=? AND consumed=0',(g2,))]
+            self.assertTrue(any('Reply in '+REPLY_LANGUAGE in t for t in rows),rows)
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_finish_call_on_a_drifting_reply_queues_no_nudge_that_would_defer_it(self):
+        # `follows` started True for every tool-call reply, but a reply that calls `finish`
+        # ends the goal on this very tick, and `_finish` defers whenever an unconsumed inbox row waits: the
+        # drift nudge written a few lines earlier would defer the completion it precedes by a paid turn (or
+        # for good, if the daemon stops). The drift is still an event; only the nudge is withheld.
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            # The fixture's loop gates are off: a `finish` call reaches `_finish` without a `define_done` first,
+            # so the goal really completes on this tick (with the gates on it would be refused before that).
+            self.assertFalse(rt.loop_gates)
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            self.replies(dict(call('finish',dict(summary='done')),content=zh))
+            self.assertTrue(rt._tick(gid))
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(drifts),1,'the drift is still an event')
+            self.assertFalse(drifts[0]['nudged'],'the finish call ends the goal, so no turn follows it')
+            rows=[r[0] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))]
+            self.assertFalse([t for t in rows if 'Reply in '+REPLY_LANGUAGE in t],
+                             'no nudge is left for the finish on this tick to defer: %r' % (rows,))
+            # The control: the same drifting prose with a call that does NOT end the goal is still nudged,
+            # so the helper reads the call's name rather than making every tool-call reply silent.
+            g2=rt.store.enqueue('A second goal, whose reply keeps running.')
+            self.replies(dict(call('read',dict(path='x')),content=zh))
+            self.assertTrue(rt._tick(g2))
+            drifts=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(g2,))]
+            self.assertEqual(len(drifts),1)
+            self.assertTrue(drifts[0]['nudged'],'a turn follows a call that does not finish')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_language_setting_with_no_script_table_says_so_in_the_log_once(self):
+        # `--to` a name with no script table leaves the drift check switched off, and the CLI's
+        # `check: false` note was the only place that said so: a session started elsewhere had nothing in its log
+        # to say why no drift was ever detected. One `language_setting_unchecked` event per process per name, not
+        # per turn. A name written in letters the census knows is read as its script, so the
+        # branch is left for a name whose own letters are in no table at all (Runic here).
+        name='\u16a0\u16a2\u16a6\u16a8\u16b1\u16b2'
+        conf=json.loads((self.home/'config.json').read_text());conf['language']=name
+        (self.home/'config.json').write_text(json.dumps(conf))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('A goal in a language with no script table.')
+            self.replies(dict(role='assistant',content='ok'))
+            self.assertTrue(rt._tick(gid))
+            rows=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_setting_unchecked'",(gid,))]
+            self.assertEqual(len(rows),1,'the unchecked setting is in the log')
+            self.assertEqual(rows[0]['language'],name)
+            g2=rt.store.enqueue('A second goal in the same session.')
+            self.replies(dict(role='assistant',content='ok'))
+            self.assertTrue(rt._tick(g2))
+            self.assertEqual(rt.store.db.execute(
+                "SELECT COUNT(*) FROM events WHERE kind='language_setting_unchecked'").fetchone()[0],1,
+                'one per process per name, not one per turn')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_an_empty_language_setting_is_refused_instead_of_silently_ignored(self):
+        # `--to ''` is falsy, so it skipped both writes and printed a derived answer while an old
+        # `language` key stayed in config.json, disagreeing with the display.
+        self.cmd('language',['--to','Chinese'])
+        for empty in ('','   '):
+            out=self.cmd('language',['--to',empty],code=1)
+            self.assertIn('--auto',out['error'],'the refusal names how to drop the setting')
+            self.assertEqual(self.cmd('language',[])['language'],'Chinese','the setting is unchanged')
+        self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Chinese')
+        # `--to '' --auto` is a contradiction about what the command is for, and it used to be
+        # answered with the blank-name error. Both flags together is the thing to say, whatever the name is.
+        out=self.cmd('language',['--to','','--auto'],code=1)
+        self.assertIn('not both',out['error'],'the two flags together are named, not the empty name')
+        self.assertEqual(self.cmd('language',[])['language'],'Chinese','the setting is unchanged')
+
+    def test_a_corrupt_config_is_an_error_the_owner_can_act_on_not_a_traceback(self):
+        # the `language` op read config.json unguarded. It writes the setting, so unlike `prompt` it
+        # must not fall back to the defaults (that would rewrite the file and lose the rest), and it must not
+        # traceback: valid JSON of the wrong shape reached cfg['language'] as a TypeError.
+        for text,why in (('not json{','not valid JSON'),('[]','not a JSON object'),('[1, 2]','not a JSON object')):
+            (self.home/'config.json').write_text(text)
+            for extra in (['--to','Chinese'],['--auto']):
+                out=self.cmd('language',extra,code=1)
+                self.assertIn(why,out['error'],'%s %s names the shape: %s' % (text,extra,out['error']))
+                self.assertIn('config.json',out['error'],'the error says which file to fix')
+            self.assertEqual((self.home/'config.json').read_text(),text,'the op did not rewrite the corrupt file')
+        (self.home/'config.json').write_text('{"name": "test"}')
+        self.assertEqual(self.cmd('language',[])['language'],'English','a repaired config works again')
+
+    def test_prompt_and_language_refuse_one_corrupt_config_the_same_way(self):
+        # `agent prompt` read config.json in its own try/except and fell back to the defaults on a
+        # corrupt file, while `agent language` refused it. Two ops, one home, two answers about the language. Both
+        # go through `cli._read_config` now: a corrupt or wrong-shape file is refused by both with the same message,
+        # and only the no-config-yet case differs (prompt prints the defaults before `init`; language says to run it).
+        for text,why in (('not json{','not valid JSON'),('[]','not a JSON object')):
+            (self.home/'config.json').write_text(text)
+            for op,extra in (('prompt',[]),('language',[]),('language',['--to','Chinese'])):
+                out=self.cmd(op,extra,code=1)
+                self.assertIn(why,out['error'],'%s %s: %s' % (op,extra,out['error']))
+                self.assertIn('config.json',out['error'],'the error says which file to fix')
+            self.assertEqual((self.home/'config.json').read_text(),text,'neither op rewrote the corrupt file')
+        # a home with no config at all still prints a prompt: that is what `prompt` is for before `init`
+        (self.home/'config.json').unlink()
+        out=self.cmd('prompt',[])
+        self.assertIn('human',out['prompt'],'a home with no config yet still renders the defaults')
+        self.assertIn('run agent init first',self.cmd('language',[],code=1)['error'],
+                      'the writing op still says how to make one')
+
+    def test_a_restart_derives_the_same_language_from_the_same_goals(self):
+        # a derived name must not live only on the running runtime. `derive` is a pure function of
+        # the goal window and the window is created order, so a turn, the CLI (`from_home`) and a restart all
+        # land on the same name, or the prompt (a cached prefix) changes across a restart and every reply of
+        # the session would be nudged. Pins the invariant a later `derive` change or a moved window keeps.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+            first=language.owner(rt)
+        finally:
+            rt.mail.close();rt.store.close()
+        rt=Runtime(self.home)
+        try:
+            again=language.owner(rt)
+            self.assertEqual((first['name'],first['source']),('Chinese','your goals'),'the goal names Chinese')
+            self.assertEqual(again,first,'a restart re-derives the same name, scripts and source')
+            self.assertEqual(getattr(rt,'_language_owner',(None,None))[1],first,'the answer is cached by window')
+            self.assertEqual(language.from_home(self.home),first,'the CLI reads the same name as the turn')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_language_set_after_the_derived_one_is_cached_still_wins(self):
+        # (called fragile, not a bug): `owner` checks config before the `_language_owner` cache and
+        # returns early on a name, so a setting applied to the running runtime (`_follow_config`) outranks a
+        # derivation cached on a previous turn. The risk is a later edit that moves the cache read above the
+        # config read: the session would keep the derived language while `agent prompt` named the setting. This
+        # walks the cycle on one runtime - derive and cache, set, drop - so that edit fails here.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese','the goal names Chinese')
+            cached=getattr(rt,'_language_owner')
+            self.assertIsNotNone(cached,'the derivation is cached for the next turn')
+            rt.config['language']='French'
+            self.assertEqual(language.owner(rt),dict(name='French',scripts=('Latin',),source='config'),
+                             'a setting applied after the cache was filled still wins')
+            self.assertEqual(getattr(rt,'_language_owner'),cached,'the derivation is untouched by the setting')
+            rt.config.pop('language',None)                   # `--auto`: back to the same goals, uncached or cached
+            self.assertEqual(language.owner(rt)['name'],'Chinese',
+                             'dropping the setting falls back to the derivation, not the default')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_an_edited_goal_text_is_not_served_from_the_cache(self):
+        # the cache was keyed by goal ids alone, so an in-place edit of a goal's prompt kept its id and
+        # the session went on answering with the derivation of the text that was gone. No CLI path edits a prompt
+        # in place today, so this pins the cache's premise rather than a live bug: the key is the ids AND their
+        # texts, so the next call after an edit re-derives.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                                 '\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese','the goal names Chinese')
+            key,cached=getattr(rt,'_language_owner')
+            self.assertIn(gid,[k[0] for k in key],'the window key names the goal id')
+            rt.store.db.execute('UPDATE goals SET prompt=? WHERE id=?',
+                                ('Fix the failing push step, then open a PR. ' * 4,gid))
+            self.assertEqual(language.owner(rt)['name'],'English',
+                             'a text edited in place re-derives instead of serving the cache')
+            self.assertNotEqual(getattr(rt,'_language_owner'),(key,cached),'the edited window is a new key')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_the_language_op_uses_the_config_it_wrote_instead_of_reading_it_again(self):
+        # `agent language --to NAME` wrote config.json and then called `from_home(home)`, which read
+        # the file again - a second writer in between would be reported as the name this op just set. The op now
+        # passes the config it read and wrote; this pins that the argument is used and that omitting it still
+        # reads the file, so `agent prompt` (which has no config in hand) keeps its behaviour.
+        from caminus.ember.resident import language
+        from caminus.ember.resident.store import atomic_json
+        cfg=json.loads((self.home/'config.json').read_text())
+        cfg['language']='French';atomic_json(self.home/'config.json',cfg)
+        self.assertEqual(language.from_home(self.home)['name'],'French','no argument: the file, as before')
+        self.assertEqual(language.from_home(self.home,{'language':'Chinese'})['name'],'Chinese',
+                         'the argument wins over a file that says otherwise')
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c'
+                             '\u7136\u540e\u5f00 PR\u3002')
+        finally:
+            rt.mail.close();rt.store.close()
+        self.assertEqual(language.from_home(self.home,{})['name'],'Chinese',
+                         'a config with no language still falls through to the goals')
+        out=self.cmd('language',['--to','Korean'])
+        self.assertEqual((out['language'],out['source'],out['scripts']),('Korean','config',['Hangul']),
+                         'the op reports the name it wrote, and writes it')
+        self.assertEqual(json.loads((self.home/'config.json').read_text())['language'],'Korean')
+
+    def test_two_language_writers_do_not_lose_each_others_keys(self):
+        # `agent language` read config.json, changed one key and wrote the whole file back. Two writers that
+        # both read before either wrote lost one update: the second write carried the first key's old value.
+        # `atomic_json` only makes each write whole. The op now re-reads and writes under `config.lock`.
+        # The lock is held here before the writer starts, so the writer cannot write until this test's own
+        # change has landed; a write built on the pre-lock read would revert it, and does not.
+        import fcntl
+        from caminus.ember.resident.store import atomic_json
+        stale=json.loads((self.home/'config.json').read_text())
+        with (self.home/'config.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            p=subprocess.Popen(self.argv('language',['--to','Korean']),
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.processes.append(p)
+            # another writer lands a key while the language writer is between its read and its write
+            atomic_json(self.home/'config.json',{**stale,'marker':1})
+            time.sleep(.2)
+            self.assertNotIn('language',json.loads((self.home/'config.json').read_text()),
+                             'the writer is blocked on the lock, not racing the test')
+            fcntl.flock(held,fcntl.LOCK_UN)
+        out,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,0,out+'\n'+err)
+        cfg=json.loads((self.home/'config.json').read_text())
+        self.assertEqual(cfg.get('language'),'Korean','the writer kept the name it set')
+        self.assertEqual(cfg.get('marker'),1,'the writer did not revert a key it never read under the lock')
+
+    def test_an_op_that_settles_one_key_keeps_a_key_another_op_settled_meanwhile(self):
+        # The Ember review of #390: `config_lock` was taken by `agent language` and by nothing else, while every
+        # other op that writes config.json read the file once, changed its own key and wrote the whole file back.
+        # `atomic_json` only makes each write whole, so two such ops that both read before either wrote lost one
+        # update. The lock alone would not have been enough here: the fix is that each op hands config_write the
+        # read it based its change on, and the write is a three-way merge onto a fresh read taken under the lock.
+        # The lock is held here for the whole read-modify-write of the op under test, so a write built on the
+        # pre-lock read would revert the key this test lands and does not.
+        import fcntl
+        from caminus.ember.resident.store import atomic_json
+        stale=json.loads((self.home/'config.json').read_text())
+        self.assertNotIn('language',stale,'the fixture starts without the key the other writer settles')
+        self.assertFalse(stale.get('sim'),'the fixture starts with the SIM log unset (the op below sets it)')
+        with (self.home/'config.lock').open('a') as held:
+            fcntl.flock(held,fcntl.LOCK_EX)
+            p=subprocess.Popen(self.argv('sim',['--on']),
+                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.processes.append(p)
+            # another op lands a key while the writer is between its read and its write
+            atomic_json(self.home/'config.json',{**stale,'language':'Korean'})
+            time.sleep(.2)
+            self.assertFalse(json.loads((self.home/'config.json').read_text()).get('sim'),
+                             'the writer is blocked on the lock, not racing the test')
+            fcntl.flock(held,fcntl.LOCK_UN)
+        out,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,0,out+'\n'+err)
+        cfg=json.loads((self.home/'config.json').read_text())
+        self.assertTrue(cfg.get('sim'),'the writer settled the key it was asked to settle')
+        self.assertEqual(cfg.get('language'),'Korean',
+                         'the writer did not revert a key another op settled while it held the file open')
+
+    def test_follow_config_reads_the_config_and_writes_nothing(self):
+        # The review of 133afff named `runtime._follow_config` as a second, unlocked writer of config.json, so
+        # the race `config_lock` closes would still be live between a daemon and `agent language`. It is not a
+        # writer: it reads the file into `fresh` and updates `self.config` in memory, and every
+        # atomic_json(config.json) call site is in cli.py. Both halves are pinned here so the premise cannot
+        # quietly become true: the behavioural half fails if the daemon ever writes the file, the source half
+        # fails if a writer appears outside cli.py. If one of them fails, the P1 is live and the lock belongs
+        # where the failing half points.
+        import ast
+        rt=Runtime(self.home)
+        try:
+            # A changed stamp is what makes _follow_config read at all: with the stamp unchanged it returns
+            # before touching the file, and an equality assertion would prove nothing about the read path.
+            cfg=json.loads((self.home/'config.json').read_text())
+            cfg['sim']=not bool(cfg.get('sim',True))
+            (self.home/'config.json').write_text(json.dumps(cfg))
+            rewritten=(self.home/'config.json').read_bytes()
+            rt._follow_config()
+            self.assertEqual(bool(rt.config.get('sim',True)),cfg['sim'],
+                             'the read path took the new value into the running config')
+            self.assertEqual((self.home/'config.json').read_bytes(),rewritten,
+                             '_follow_config read config.json and left its bytes alone')
+        finally:
+            rt.mail.close();rt.store.close()
+        pkg=ROOT/'python'/'caminus'/'ember'/'resident'
+        files=sorted(pkg.glob('*.py'))
+        self.assertGreater(len(files),10,'the glob reads the resident package (a folder that moved would pass)')
+        # The source half, as the review of #390 asked: the old check asserted only which *file* held the
+        # writes, so it passed for a call that wrote config.json in the open - it named the lock and pinned
+        # nothing. Each write must now sit in a function that takes the lock, and there are only two such
+        # functions: `config_write` (an op's own change merged onto a read taken under the lock) and
+        # `write_config_whole` (a home being created, which has no earlier read to merge onto). A new bare
+        # `atomic_json(home/'config.json', cfg)` anywhere in the package fails here with its location.
+        writers={}
+        enclosers={}
+        for f in files:
+            tree=ast.parse(f.read_text())
+            for node in ast.walk(tree):
+                if not isinstance(node,ast.Call):
+                    continue
+                name=getattr(node.func,'id',None) or getattr(node.func,'attr',None)
+                if name!='atomic_json':
+                    continue
+                if not any(isinstance(n,ast.Constant) and isinstance(n.value,str) and 'config.json' in n.value
+                           for n in ast.walk(node)):
+                    continue
+                writers.setdefault(f.name,[]).append(node.lineno)
+                inside=[fn.name for fn in ast.walk(tree)
+                        if isinstance(fn,ast.FunctionDef) and fn.lineno<=node.lineno<=fn.end_lineno]
+                enclosers[(f.name,node.lineno)]=inside[-1] if inside else '(module)'
+        self.assertEqual(set(writers),{'cli.py'},
+                         'config.json is written only by the CLI ops that hold config_lock: %s' % writers)
+        self.assertEqual(set(enclosers.values()),{'config_write','write_config_whole'},
+                         'every config.json write sits in a function that holds config_lock, and an op that '
+                         'changed one key of a config it read uses config_write so it cannot revert a key '
+                         'another op settled meanwhile; these do not: %s' % enclosers)
+        # And both of those functions really lock, read and write, in that order - the test above would pass
+        # for a helper that forgot the lock.
+        self.assertEqual(len(writers['cli.py']),2,
+                         'exactly the two locking helpers write config.json directly: %s' % writers['cli.py'])
+        src=(pkg/'cli.py').read_text()
+        for fn in ('config_write','write_config_whole'):
+            body=ast.get_source_segment(src,next(n for n in ast.walk(ast.parse(src))
+                                                 if isinstance(n,ast.FunctionDef) and n.name==fn))
+            self.assertIn('with config_lock(home):',body,'%s does not hold config_lock' % fn)
+
+    def test_a_borrowed_term_is_not_a_language_drift_whatever_script_it_is_written_in(self):
+        # `_without_borrowed` dropped only Latin runs, so a Han reply that quoted a Greek or
+        # Cyrillic name in each clause kept every one of those units, and enough clauses could nudge a correct
+        # reply. The rule is about the clause, not the borrowed script: the clause's non-owner units are terms
+        # when the owner's own script out-measures them together.
+        from caminus.ember.resident import language
+        zh=('\u8bf7\u8fd0\u884c pytest \u03b1\u03b2\u03b3 \u7136\u540e\u63a8\u9001\u3002'
+            '\u7528 gh pr create \u03b4\u03b5\u03b6 \u5f00 PR\u3002'
+            '\u56de\u590d\u5728 \u03b7\u03b8\u03b9 \u8fd9\u4e2a\u7ebf\u7a0b\u3002')
+        self.assertIsNone(language.drift(zh,('Han',)),
+                          'a Greek name inside a Chinese clause is a term, not the reply switching')
+        self.assertIsNone(language.drift(zh.replace('\u03b1\u03b2\u03b3','alpha').replace('\u03b4\u03b5\u03b6','beta')
+                                          .replace('\u03b7\u03b8\u03b9','gamma'),('Han',)),
+                          'the Latin form of the same term was already a term')
+        self.assertEqual(language.drift('\u03b1\u03b2\u03b3\u03b4 \u03b5\u03b6\u03b7\u03b8 \u03b9\u03ba\u03bb\u03bc '
+                                        '\u03bd\u03be\u03bf\u03c0 \u03c1\u03c3\u03c4\u03c5',('Han',)),
+                         ('Greek',1.0),'a reply really in Greek still drifts')
+
+    def test_the_language_event_records_every_foreign_script_in_the_reply(self):
+        # the event's `script` is the largest foreign script while its `share` is the SUM of all
+        # of them, so a reply split between two scripts was recorded as if the one named held the whole share
+        # (probed: 9 Han + 5 Greek units of a Russian owner's reply named 'Han' at 0.933 when Han itself was
+        # 0.600). The split rides beside them now, `script` stays the same max `drift` names, and the nudge names
+        # the runner-up when it holds at least half the winner: unnamed, it read as the owner's own script.
+        from caminus.ember.resident import language
+        han='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00\u53d1\u3002'
+        greek=('\u03b1\u03b2\u03b3\u03b4 \u03b5\u03b6\u03b7\u03b8 \u03b9\u03ba\u03bb\u03bc \u03bd\u03be\u03bf\u03c0 '
+               '\u03c1\u03c3\u03c4\u03c5')
+        conf=json.loads((self.home/'config.json').read_text());conf['language']='Russian'
+        (self.home/'config.json').write_text(json.dumps(conf))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('A goal its owner writes in Russian.')
+            nudge=language.check(rt,gid,han+' '+greek+' \u0438')
+            self.assertIn('Reply in Russian',nudge)
+            self.assertIn('(Han and Greek)',nudge,
+                          "the runner-up is named: alone it read as the owner's own script")
+            rows=[json.loads(r[0]) for r in rt.store.db.execute(
+                "SELECT data FROM events WHERE goal=? AND kind='language_drift'",(gid,))]
+            self.assertEqual(len(rows),1)
+            data=rows[0]
+            self.assertEqual(data['scripts'],{'Han':9,'Greek':5},'every foreign script is in the event')
+            self.assertEqual(data['script'],max(data['scripts'],key=data['scripts'].get),
+                             'the named script is still the largest one, as `drift` returns it')
+            self.assertEqual(data['share'],round(14/15,3),'share is still their sum, not the winner\'s')
+            self.assertEqual(sum(data['scripts'].values()),14,'the split adds up to the share it explains')
+            # a clear winner is named alone: the runner-up under half the winner is not what the reply slid into,
+            # so naming it would send the owner looking for a script their reply barely used.
+            g2=rt.store.enqueue('A second goal in the same session.')
+            self.assertIn('(Han)',language.check(rt,g2,han+' '+han+' \u03b1\u03b2\u03b3\u03b4 \u0438'))
+            self.assertNotIn('and Greek',language.check(rt,g2,han+' '+han+' \u03b1\u03b2\u03b3\u03b4 \u0438'))
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_the_language_cadence_counts_the_reply_being_censused(self):
+        # the count of assistant events since the last nudge is only right because
+        # `store.model_reply` writes the reply's `assistant` event before `_tick` calls `check`. Hand-written
+        # events would not show a later move of that write, so this drives `model_reply` itself: nudge at reply
+        # N, then replies N+1 and N+2 are not due and N+3 is.
+        from caminus.ember.resident import language
+        zh='\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00 PR (base ember-next)\u3002'
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            reply=dict(role='assistant',content=zh)
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),'the first drift of the goal is due')
+            rt.store.model_reply(gid,dict(reply))
+            self.assertEqual(language.check(rt,gid,zh),'','the reply that was nudged is one turn since it')
+            rt.store.model_reply(gid,dict(reply))
+            self.assertEqual(language.check(rt,gid,zh),'','two turns since the nudge is not DRIFT_EVERY')
+            rt.store.model_reply(gid,dict(reply))
+            self.assertIn('Reply in '+REPLY_LANGUAGE,language.check(rt,gid,zh),
+                          'the third reply after the nudge is due: the censused reply is in the count')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_foreign_phrase_that_an_english_language_reply_quotes_is_stripped(self):
+        # "Good point — 谢谢你不错不错不错." is 82 % Han by units and fires. No floor can separate
+        # it from a real switch, and neither remedy that suggests itself binds on it: own=2 already reaches the
+        # mixed branch (so "some minimum of the owner's units before the whole-reply rule" is what `own >= 2` is),
+        # and other=9 clears WHOLE_MIN_UNITS by six either way. The separable part is that the phrase is a
+        # citation, which `prose()` already strips in every quoted or code form; the bare shape stays counted as
+        # the documented cost, so this test would have to change if a floor ever does separate it.
+        from caminus.ember.resident import language
+        han = '\u8c22\u8c22\u4f60\u4e0d\u9519\u4e0d\u9519\u4e0d\u9519'
+        self.assertEqual(language.drift('Good point \u2014 %s.' % han, ('Latin',)),
+                         ('Han', 9 / 11), 'bare, the phrase is the reply by units: the cost this rule cannot remove')
+        for why, quoted in (('straight', '"%s"'), ('typographic', '\u201c%s\u201d'), ('corner', '\u300c%s\u300d'),
+                            ('guillemet', '\u00ab%s\u00bb'), ('code', '`%s`')):
+            self.assertIsNone(language.drift('Good point \u2014 %s.' % (quoted % han), ('Latin',)),
+                              'a quoted phrase is a citation, not the reply switching (%s)' % why)
+
+    def test_the_cli_reads_a_home_whose_path_holds_a_uri_metacharacter(self):
+        # (could not be reproduced): `from_home` builds a read-only URI from the store path, and
+        # `urllib.parse.quote` escapes `?` and `#` by default, so a home `a?b#c` reads its goals rather than
+        # silently losing them. Pinned because that percent-encoding is load-bearing: `quote(..., safe='/')` or
+        # an unquoted path would break such a home quietly, and the CLI would name a different language than a
+        # turn on the same goals.
+        from caminus.ember.resident import language
+        odd=Path(str(self.home)+'?x#y')
+        store=Store(odd)
+        try:
+            store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c\u7136\u540e\u5f00 PR\u3002')
+        finally:
+            store.close()
+        self.assertEqual(language.from_home(odd)['name'],'Chinese','a home with ? and # still reads its goals')
+
+    def test_a_named_language_is_not_renamed_by_a_later_goal(self):
+        # `derive` reads the first eight goals, so a ninth goal could otherwise flip the name - and the prompt
+        # is a cached prefix that must not change as goals are added. Once the goals name a language it is the
+        # session's; while they cannot (a Latin corpus), the answer is the default and a later goal may name it.
+        from caminus.ember.resident import language
+        rt=Runtime(self.home)
+        try:
+            rt.store.enqueue('\u4fee\u590d\u5931\u8d25\u7684\u63a8\u9001\u6b65\u9aa4\uff0c\u7136\u540e\u5f00 PR\u3002')
+            self.assertEqual(language.owner(rt)['name'],'Chinese')
+            for _ in range(9):
+                rt.store.enqueue('Fix the failing push step and open the pull request against ember-next.')
+            self.assertEqual(language.owner(rt)['name'],'Chinese',
+                             'a named language is the session\'s, not the first eight goals\'')
+            # every reader agrees after the later goals: the CLI (`from_home`) and a fresh runtime derive the
+            # same name the running turn reads(a sticky in-process pin said otherwise)
+            self.assertEqual(language.from_home(self.home)['name'],'Chinese','the CLI agrees after later goals')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_an_unlisted_language_names_its_census_and_which_off_case_it_got(self):
+        # `--to Esperanto` has no script table, but its own letters are Latin, so the check censuses
+        # Latin (the safer shape) and the note says where that came from. Two shapes stay
+        # `check: false`, and each says which it is: a name whose letters are in no script the census knows
+        # (Runic), and a name whose letters are split between known scripts with no majority (`ab 中国`: the
+        # note used to claim its letters were in no known script).
+        # This example was `ab 中文` until made `_known` split on every letter rather than
+        # `[a-z]`: `中文` IS a table word (`_SCRIPTS_FOR['中文']`), so the name now means Chinese -- which is what
+        # the table is for -- and the split case needs a spelling whose words are in no table.
+        out=self.cmd('language',['--to','Esperanto'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('Esperanto',['Latin'],True))
+        self.assertIn('the script its name is written in',out['note'])
+        self.assertEqual(self.cmd('language',[]),dict(language='Esperanto',scripts=['Latin'],source='config',check=True,
+                                                      note=out['note']))
+        out=self.cmd('language',['--to','\u16a0\u16a2\u16a6\u16a8'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('\u16a0\u16a2\u16a6\u16a8',[],False))
+        self.assertIn('in no script this census knows',out['note'])
+        self.assertNotIn('split between',out['note'])
+        out=self.cmd('language',['--to','ab \u4e2d\u56fd'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u56fd',[],False))
+        self.assertIn('split between Han, Latin',out['note'],'the note names the scripts its letters are in')
+        self.assertNotIn('in no script this census knows',out['note'],'its letters ARE in known scripts')
+        # and a name whose non-Latin word IS in the table now resolves to it: `中文` is `_SCRIPTS_FOR['中文']`,
+        # which the old `[a-z]+` split could never match (it read no word at all for an accented or non-Latin
+        # name, so any such word was invisible to the table).
+        out=self.cmd('language',['--to','ab \u4e2d\u6587'])
+        self.assertEqual((out['language'],out['scripts'],out['check']),('ab \u4e2d\u6587',['Han'],True),
+                         'a word of the table inside the name names the script')
+
+    def test_reading_the_language_creates_no_store_and_no_home(self):
+        # `language` sat under `store=Store(home)`, so a typo'd `--home` was handed a directory and an
+        # agent.sqlite3 as the side effect of reading a setting, and an initialized home whose store had been
+        # moved got an empty one back. It reads through `language.from_home` (config, then the store mode=ro) like
+        # `agent prompt`, so neither a read nor the write creates either file.
+        fresh=S/(self.key+'-fresh')
+        p=subprocess.run([sys.executable,'-I','-c',BOOT,str(ROOT/'python'),'env','agent','--local','language',
+                          'test','--home',str(fresh),'--json'],capture_output=True,text=True)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        self.assertIn('not initialized',p.stdout)
+        self.assertFalse(fresh.exists(),'a read created no home')
+        for name in ('agent.sqlite3','agent.sqlite3-wal','agent.sqlite3-shm'):
+            path=self.home/name
+            if path.exists():path.unlink()
+        out=self.cmd('language',['--to','Chinese'])
+        self.assertEqual((out['language'],out['source']),('Chinese','config'))
+        self.assertFalse((self.home/'agent.sqlite3').exists(),'setting the language created no store')
+        self.assertEqual(self.cmd('language',[])['language'],'Chinese','the setting reads back')
+        self.assertFalse((self.home/'agent.sqlite3').exists(),'reading it created no store')
+
     def test_checkpoint_and_rollback_put_the_paths_back(self):
         target=self.home/'work.txt';target.write_text('before\n')
         rt=Runtime(self.home)
@@ -5162,6 +6934,38 @@ for line in sys.stdin:
                 rt.tick(gid)
             self.assertEqual(rt.store.goal(gid)['state'],'completed',[(e['kind'],str(e['data'])[:200]) for e in rt.store.events() if e['goal']==gid])
         finally:rt.mail.close();rt.store.close()
+
+    def test_a_free_goals_tool_call_reply_is_not_nudged_about_its_language(self):
+        # `check`'s docstring says a drift on a free-time goal is recorded and never nudged (the
+        # goal is not graded and has no next graded turn), but `kind` was read inside `if plain:`, so `follows`
+        # stayed True for a tool-call reply on a free goal and a nudge was queued anyway. `kind` is read for every
+        # reply now. A work goal's tool-call reply is still nudged, which the next assertion pins.
+        class Drift:
+            def __init__(self,*replies):self.replies=list(replies)
+            def context_size(self):return 65536
+            def tokens(self,m,t):return len(json.dumps([m,t]))//4
+            def complete(self,messages,tools=None,max_tokens=None,on_delta=None):return self.replies.pop(0)
+        chinese='\u5206\u652f\u5df2\u63a8\u9001\uff0c\u73b0\u5728\u5f00 PR\u3002'
+        slid=call('terminal',dict(command='printf ok'));slid['content']=chinese
+        rt=self.free_runtime(model=Drift(slid,dict(role='assistant',content='Resting now.')))
+        try:
+            gid=rt.free.pulse()
+            for _ in range(6):
+                if rt.store.goal(gid)['state'] in ('completed','paused','error'):break
+                rt.tick(gid)
+            drifts=[e['data'] for e in rt.store.events() if e['kind']=='language_drift' and e['goal']==gid]
+            self.assertEqual(len(drifts),1,'the drift is still an event: it is the rate this feature is measured by')
+            self.assertFalse(drifts[0]['nudged'],'a free goal has no next graded turn to nudge')
+            self.assertEqual([x['kind'] for x in self.steers(gid)],[],'no nudge rides a free goal')
+        finally:rt.mail.close();rt.store.close()
+        # the work branch is unchanged: the same reply on a work goal queues the nudge (existing test pins the text,
+        # this one pins that the free/ work split did not switch the nudge off for everyone). The legacy fixture is
+        # left as setup made it: loop gates off, so `finish` completes without a done check to answer first.
+        self.replies(slid,call('finish',dict(summary='Opened the pull request.')))
+        goal=self.cmd('once',['--goal','Open the pull request against ember-next.'])
+        drifts=[e['data'] for e in self.cmd('events')
+                if e['kind']=='language_drift' and e['goal']==goal['id']]
+        self.assertTrue(drifts and drifts[0]['nudged'],'a work goal is still nudged')
 
     def test_free_time_budget_on_a_priced_remote_model(self):
         import types
@@ -9615,6 +11419,32 @@ for line in sys.stdin:
             self.assertNotIn(gid,rt._out_boost,'the boost ends with the whole reply')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_failed_model_call_does_not_count_a_plain_reply(self):
+        # `_plain_reply` records `plain_replies[gid]` from a dispatch the tick computed before
+        # the call could fail. A retryable cut stores nothing and runs the tick again, so the reply that finally
+        # arrives must be the first of its run, not the second: the pause after PLAIN_TEXT_LIMIT plain replies
+        # must not be reached on retries. Pins the invariant; `_tick` recomputes the dispatch after the call,
+        # which is what makes it hold.
+        from caminus.ember.resident.model import ModelTruncated
+        self.gates_on()
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Create the file.')
+            real=rt.model.complete
+            def failing(messages,tools=None,max_tokens=None,**kw):
+                if tools is None:return real(messages,tools,max_tokens=max_tokens,**kw)   # (the judge)
+                raise ModelTruncated(dict(content='half'),retryable=True)
+            rt.model.complete=failing
+            rt.tick(gid)
+            self.assertNotIn(gid,rt.plain_replies,'a reply that never arrived is not a plain reply')
+            rt.model.complete=real
+            rt.retry.pop(gid,None);rt.store.update(gid,state='working')
+            self.replies(dict(role='assistant',content='I think it is finished.'))
+            rt.tick(gid)
+            nudges=[e['data'] for e in rt.store.events() if e['kind']=='plain_text_nudge']
+            self.assertEqual([n['replies'] for n in nudges],[1],'the reply after a retry is the first of its run')
+        finally:rt.mail.close();rt.store.close()
+
     def test_three_cut_off_replies_in_a_row_pause_the_goal(self):
         cut=lambda:dict(call('write',dict(path='big.txt',content='x')),_finish_reason='length')
         self.replies(cut(),cut(),cut(),call('finish',dict(summary='never reached')))
@@ -10269,6 +12099,276 @@ for line in sys.stdin:
         self.assertIn('ZZONE one',body)
         self.assertNotIn('ZZTWO',body)                # the withdrawn text never reached a turn
         self.cmd('unsend',['missing-goal'],code=1)
+
+    def test_the_language_default_names_no_language_and_a_derived_one_is_named(self):
+        # `derive` refuses Latin script (English, Spanish and French share it), so the fallback
+        # name English is a label and nothing more; naming it in the prompt told a Spanish owner who never ran
+        # `--to` to write in a language that is not theirs. A language the owner's own goals do establish is
+        # still written as one, which is the other half of the rule.
+        self.assertIn(REPLY_LANGUAGE,self.cmd('prompt',[])['prompt'])
+        self.assertNotIn('Your human works in',self.cmd('prompt',[])['prompt'])
+        self.cmd('send',['\u5206\u652f\u5df2\u63a8\u9001\u3002\u73b0\u5728\u5f00\u53d1\u3002'])   # (a goal in Chinese)
+        text=self.cmd('prompt',[])['prompt']
+        self.assertIn('Your human works in Chinese',text,'a name the goals establish is written as such')
+        self.assertIn('in Chinese',text)
+
+    def test_unsend_and_the_interrupt_hold_skip_the_harness_note_by_its_source(self):
+        # the language nudge is a harness note with no leading `[`, so up-arrow withdrew it as
+        # if the human had written it, and a held goal lifted its hold on it. Both read `inbox.source` now, and
+        # the `[` rule stays for a note written before the column existed.
+        gid=self.cmd('send',['goal'])['id']
+        nudge='Reply in '+REPLY_LANGUAGE+'.'
+        rt=Runtime(self.home)
+        try:
+            rt.store.db.execute("INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,'harness')",(gid,nudge,'nudge'))
+            self.assertEqual(rt.store.unsend(gid),(gid,None),"a harness note is not the human's to withdraw")
+            self.assertEqual([r[0] for r in rt.store.db.execute(
+                'SELECT text FROM inbox WHERE goal=? AND consumed=0',(gid,))],[nudge],'and it stays in the inbox')
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,'please use tabs','steer'))
+            self.assertEqual(rt.store.unsend(gid),(gid,'please use tabs'),"the human's own message still withdraws")
+            # the interrupt hold: a harness note is not a message, so it does not lift the hold
+            self.replies(dict(role='assistant',content='noted'))
+            rt._held[gid]=time.time()
+            self.assertFalse(rt._tick(gid),'held: a harness note does not lift the hold')
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,'go on','steer'))
+            self.assertTrue(rt._tick(gid),"the human's message lifts it")
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_peers_message_is_neither_the_humans_words_nor_the_harnesss_note(self):
+        # mail.receive filed a peer's message with no `source`, so it read as
+        # the human at every `!= 'harness'` test: up-arrow withdrew it as if the owner typed it, it lifted an
+        # interrupted goal's hold, and as an "answer" it reset the plain-text pause. One predicate now
+        # (`store.from_human`, and `store.HUMAN_ROWS` for the two queries), and mail.py files `source='peer'`.
+        from caminus.ember.resident.store import from_human, PEER_PREFIX
+        self.assertTrue(from_human(''), 'the column default is still the human')
+        self.assertTrue(from_human(None), 'a missing value reads as the column default, the human')
+        self.assertFalse(from_human('harness'))
+        self.assertFalse(from_human('peer'))
+        gid=self.cmd('send',['goal'])['id']
+        rt=Runtime(self.home)
+        try:
+            peer_text=PEER_PREFIX+'\n'+json.dumps(dict(id='x',sender='other',text='please use tabs'))
+            rt.store.db.execute("INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,'peer')",
+                                (gid,peer_text,'nudge'))
+            self.assertEqual(rt.store.unsend(gid),(gid,None),'a peer message is not the human\'s to withdraw')
+            self.assertEqual(rt.store.db.execute('SELECT count(*) FROM inbox WHERE goal=?',(gid,)).fetchone()[0],1,
+                             'and it stays in the inbox for the agent to read')
+            # the interrupt hold: a peer's mail does not lift it
+            self.replies(dict(role='assistant',content='noted'))
+            rt._held[gid]=time.time()
+            self.assertFalse(rt._tick(gid),'held: a peer message does not lift the hold')
+            # ...and it is restated as a peer's, not under the human's heading
+            out=rt._restate_goal(gid,[])[-1]['content']
+            human_part=out.partition('[peer messages,')[0]
+            self.assertNotIn('please use tabs',human_part,'not restated as the human\'s words')
+            self.assertIn('never approval',out)
+            # a row written before `source` existed, in mail.py's old shape, is a peer's too
+            rt.store.db.execute('DELETE FROM inbox WHERE goal=?',(gid,))
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,peer_text,'nudge'))
+            self.assertEqual(rt.store.unsend(gid),(gid,None),'the prefix keeps an old peer row out of up-arrow')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_compaction_restates_a_harness_note_as_the_harness_and_the_human_as_themselves(self):
+        # the drift nudge is filed as a steer too, so `_restate_goal` restated it under "steers
+        # and nudges" as words the human had said. Each steer carries its source now: the harness's notes get
+        # their own labelled section, and the human's words are given the budget first.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Open the pull request against ember-next.')
+            rt.store.add_steer(gid,'please use tabs')
+            rt.store.add_steer(gid,'Reply in '+REPLY_LANGUAGE+'.','nudge','harness')
+            rt.store.db.execute("INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,'harness')",
+                                (gid,'[gate] the gate fails now','nudge'))
+            out=rt._restate_goal(gid,[])[-1]['content']
+            human,_,notes=out.partition('[harness notes,')
+            self.assertIn('please use tabs',human)
+            self.assertNotIn(REPLY_LANGUAGE,human,"the nudge is not restated as the human's words")
+            self.assertNotIn('the gate fails now',human)
+            self.assertIn(REPLY_LANGUAGE,notes)
+            self.assertIn('the gate fails now',notes)
+            self.assertIn('not words your human said',notes)
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_an_old_database_migrates_under_the_write_lock(self):
+        # `table_info` then `ALTER` is a check-then-act; two openers of the same old database
+        # both saw the column missing and the loser raised `duplicate column name` out of `Store.__init__`. The
+        # migration runs under BEGIN IMMEDIATE now, so openers serialize and every one of them finds the work done.
+        import sqlite3
+        home=self.home/'migrate';home.mkdir()
+        db=sqlite3.connect(home/'agent.sqlite3')
+        db.executescript("""
+          CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,
+            messages TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', steps INTEGER NOT NULL DEFAULT 0, step_limit INTEGER,
+            deadline REAL, created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE TABLE inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL,
+            text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL);
+          CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, goal TEXT,
+            kind TEXT NOT NULL, data TEXT NOT NULL);""")
+        db.commit();db.close()
+        stores,errs=[],[]
+        start=threading.Barrier(4)
+        def open_it():
+            start.wait()
+            try:
+                s=Store(home)
+                try:
+                    # read and close in the thread that opened it: a sqlite connection is thread-affine
+                    stores.append({r['name'] for r in s.db.execute('PRAGMA table_info(steers)')})
+                finally:
+                    s.close()
+            except Exception as e:errs.append(e)
+        threads=[threading.Thread(target=open_it) for _ in range(4)]
+        for t in threads:t.start()
+        for t in threads:t.join(30)
+        self.assertEqual(errs,[],'every opener migrated it or found the work done')
+        self.assertEqual(len(stores),4)
+        for cols in stores:
+            self.assertTrue({'kind','source'}<=cols,'the columns the migration adds are there')
+
+    def test_rows_filed_before_the_source_column_are_labelled_by_their_text_shape(self):
+        # `source` was added with `NOT NULL DEFAULT ''`, and `''` means the human; so every inbox row and steer
+        # written before the column existed read as the owner's words from the moment it appeared. In a
+        # pre-column database a `[gate]` note or a peer's mail then reset the plain-text pause (`_answering`
+        # reads `human=any(from_human(...))`), restated under the human's heading in a compaction, and were
+        # counted by the judge as steers. `HUMAN_ROWS` already keeps the two shapes for its own two queries;
+        # the migration now writes the same answer into the column, once, so every reader agrees.
+        #
+        # The backfill runs only in the opener that ADDED the column. A row the human writes afterwards that
+        # starts with `[` (a pasted log line) keeps `''` -- the documented limit of the shape rule -- and it
+        # must not be relabelled by a later open, which is the second half of this test.
+        import sqlite3
+        from caminus.ember.resident.store import PEER_PREFIX, from_human
+        home=self.home/'legacysource';home.mkdir()
+        db=sqlite3.connect(home/'agent.sqlite3')
+        db.executescript("""
+          CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,
+            messages TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', steps INTEGER NOT NULL DEFAULT 0, step_limit INTEGER,
+            deadline REAL, created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE TABLE inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL,
+            text TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL);
+          CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, goal TEXT,
+            kind TEXT NOT NULL, data TEXT NOT NULL);""")
+        peer=PEER_PREFIX+chr(10)+'{"from": "peer-1", "text": "a peer goal"}'
+        for text in ('please use tabs', "[gate] the done check's gate fails now", peer, '[scheduled wake-up] '):
+            db.execute('INSERT INTO inbox(goal,text) VALUES(?,?)', ('g1', text))
+        for text in ('please use tabs', '[gate] the gate fails now', peer):
+            db.execute('INSERT INTO steers(goal,text,ts) VALUES(?,?,?)', ('g1', text, 1.0))
+        db.commit();db.close()
+        s=Store(home)
+        try:
+            inbox=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM inbox ORDER BY id')]
+            steers=[(r['text'],r['source']) for r in s.db.execute('SELECT text,source FROM steers ORDER BY id')]
+            self.assertEqual([src for _,src in inbox],['human','harness','peer','harness'],
+                             'a harness note is the harness, a peer is a peer, the human is labelled human')
+            self.assertEqual([src for _,src in steers],['human','harness','peer'])
+            self.assertTrue(from_human(inbox[0][1]),"the human's own row is still theirs")
+            # the human's pasted-log row written now: a later open must not touch it
+            s.db.execute("INSERT INTO inbox(goal,text) VALUES(?,?)",('g1','[2026-11-28] build failed: see log'))
+        finally:
+            s.close()
+        again=Store(home)
+        try:
+            row=again.db.execute("SELECT source FROM inbox WHERE text LIKE '[2026-11-28]%'").fetchone()
+            self.assertEqual(row['source'],'','a row the human wrote after the migration keeps the column default')
+            # and the rows the first open labelled are not re-derived (nor un-derived) on every start
+            self.assertEqual([r[0] for r in again.db.execute(
+                "SELECT COUNT(*) FROM inbox WHERE source='harness'")],[2],
+                'the two `[`-shaped rows stay labelled, and the human\'s pasted-log row is not added to them')
+        finally:
+            again.close()
+
+    def test_a_store_opened_while_another_holds_the_write_lock_waits_for_it(self):
+        # the second half: `BEGIN IMMEDIATE` around the migration serializes the ALTERs, and
+        # `busy_timeout` first lets the CREATEs wait — but `PRAGMA journal_mode=WAL` does NOT run SQLite's busy
+        # handler: a journal-mode change fails at once with `database is locked` while any other connection
+        # holds the file, whatever the timeout is (probed: raises immediately under a held `BEGIN IMMEDIATE`,
+        # and 3 of 480 concurrent opens of an old database still raised it). `Store.__init__` retries that one
+        # pragma against a deadline now; the racy four-opener test above only caught it once in a while.
+        import sqlite3
+        home=self.home/'walwait';home.mkdir()
+        holder=sqlite3.connect(home/'agent.sqlite3', isolation_level=None)
+        # an old database, as `test_an_old_database_migrates_under_the_write_lock` builds one: the migration
+        # the opener then runs needs real columns (`position` is filed from `created`)
+        holder.executescript("""
+          CREATE TABLE goals(id TEXT PRIMARY KEY, prompt TEXT NOT NULL, state TEXT NOT NULL,
+            messages TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '', steps INTEGER NOT NULL DEFAULT 0, step_limit INTEGER,
+            deadline REAL, created REAL NOT NULL, updated REAL NOT NULL);
+          CREATE TABLE steers(id INTEGER PRIMARY KEY, goal TEXT, text TEXT, ts REAL);""")
+        holder.execute('BEGIN IMMEDIATE')          # hold the write lock across the opener's first statements
+        out={}
+        def open_it():
+            try:
+                s=Store(home)
+                try:
+                    out['mode']=s.db.execute('PRAGMA journal_mode').fetchone()[0]
+                finally:
+                    s.close()
+            except Exception as e:out['error']=e
+        t=threading.Thread(target=open_it);t.start()
+        time.sleep(.3)                             # (the opener is inside the retry, not failing at once)
+        self.assertNotIn('error',out,'a held lock makes the opener wait, it does not raise')
+        holder.execute('COMMIT')
+        t.join(30)
+        holder.close()
+        self.assertNotIn('error',out,'the opener completed once the lock was released')
+        self.assertEqual(out.get('mode'),'wal','and the database ends up in WAL')
+
+    def test_an_up_to_date_store_opens_without_taking_the_write_lock(self):
+        # The Opus review of #390: `Store.__init__` ran `_migrate` on every open, and `_migrate` took
+        # `self.transaction()`, which is `BEGIN IMMEDIATE` - the *write* lock. So every read-only caller
+        # (`status`, `events`, `stream`, the panel's polls) queued behind the daemon's write transaction for
+        # `busy_timeout` and then failed with `database is locked`, on a store that needed no migration at all.
+        # The fix reads the schema unlocked and returns before any transaction; this pins the timing, because
+        # "did not raise" alone would still pass on an opener that waited out the whole timeout.
+        import sqlite3
+        home=self.home/'uptodate';home.mkdir()
+        Store(home).close()                        # (a current store: nothing left for the next open to add)
+        holder=sqlite3.connect(home/'agent.sqlite3',timeout=10,isolation_level=None)
+        holder.execute('PRAGMA journal_mode=WAL')
+        holder.execute('BEGIN IMMEDIATE')          # another writer holds the write lock, as the daemon does
+        try:
+            t=time.monotonic()
+            try:
+                s=Store(home)
+            except sqlite3.OperationalError as e:
+                self.fail('opening an up-to-date store waited for the write lock and failed: %s' % e)
+            else:
+                s.close()
+            took=time.monotonic()-t
+        finally:
+            holder.execute('ROLLBACK');holder.close()
+        self.assertLess(took,2.0,
+                        'an up-to-date store opened in %.1fs: it queued on the write lock (busy_timeout is 10s)'
+                        % took)
+        # and the check that lets it skip is not a permanent "already done": a column dropped from the schema
+        # must still be added back, or the skip would be a way to leave a broken store broken. (Read on a raw
+        # connection: opening a Store migrates, which would restore the column before it could be observed.)
+        s=Store(home)
+        try:
+            s.db.execute('ALTER TABLE goals DROP COLUMN wake_note')
+        finally:
+            s.close()
+        raw=sqlite3.connect(home/'agent.sqlite3')
+        try:
+            cols={r[1] for r in raw.execute('PRAGMA table_info(goals)')}
+        finally:
+            raw.close()
+        self.assertNotIn('wake_note',cols,'the column is really gone before the next open')
+        Store(home).close()
+        raw=sqlite3.connect(home/'agent.sqlite3')
+        try:
+            cols={r[1] for r in raw.execute('PRAGMA table_info(goals)')}
+        finally:
+            raw.close()
+        self.assertIn('wake_note',cols,'an incomplete store still migrates: the skip is not permanent')
 
     def test_the_goal_queue_lists_moves_and_removes_queued_goals(self):
         a=self.cmd('send',['first'])['id']
