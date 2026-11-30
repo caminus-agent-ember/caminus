@@ -367,6 +367,28 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'open
         '--config', '{"sim": false}', '--only', 'read', '--out', str(pb), '--dry-run')
 check(p.returncode == 0 and 'a real run also needs' not in p.stdout and 'billed through the owner' not in p.stdout,
       f'propose: a loopback openai brain off the relay ports is not billed ({p.returncode}; {p.stdout[-400:]})')
+# `eyes` is the second model the resident reads images with (`advisor.Eyes`), so a `--config` naming it bills every
+# image the arm reads through the owner's relay; the gate read only the brain answering the goal, printed
+# "approvals: none" and the run started (#498 review, rev-muse P1)
+pe = S / 'propose-eyes'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false, "eyes": {"provider": "anthropic", "model": "claude-haiku-5-5"}}',
+        '--only', 'read', '--out', str(pe))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pe.exists(),
+      f'propose: a --config enabling eyes bills the image reads, so it needs --approve-paid ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false, "eyes": {"provider": "anthropic", "model": "claude-haiku-5-5"}}',
+        '--only', 'read', '--out', str(pe), '--dry-run')
+check(p.returncode == 0 and '- config selects: --config (eyes)' in p.stdout and 'nothing billed' not in p.stdout
+      and 'a real run also needs' in p.stdout and '--approve-paid' in p.stdout and not pe.exists(),
+      f'propose: the plan names the eyes config as a billed brain rather than claiming nothing is billed '
+      f'({p.returncode}; {p.stdout[-400:]})')
+# an `eyes` key naming no model (null, or false: the resident's own "off") selects no second brain and stays free
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false, "eyes": null}', '--only', 'read', '--out', str(pe), '--dry-run')
+check(p.returncode == 0 and 'a real run also needs' not in p.stdout and 'billed through the owner' not in p.stdout,
+      f'propose: an eyes key naming no model selects no brain and is not billed ({p.returncode}; {p.stdout[-400:]})')
 # `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
 # a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
 pc = S / 'propose-carried'

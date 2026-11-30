@@ -482,7 +482,11 @@ def claim_lock(arms_file):
 # merges `{**brain.config(), **arm.config}` into the run's config.json, so a `--config` carrying any of these selects a
 # different (or a second) model than the one the plan named (#385 review, Opus P1)
 _BRAIN_KEYS = ('model', 'endpoint', 'provider', 'provider_kind', 'api', 'relay', 'api_key_env', 'advisor',
-               'fallback', 'fallbacks', 'providers', 'compaction_model', 'judge_model')
+               'fallback', 'fallbacks', 'providers', 'compaction_model', 'judge_model', 'eyes')
+# the keys that name a *second* model, one this gate cannot see the endpoint of: `eyes` bills every image a non-vision
+# brain reads (advisor.Eyes, through `providers`, normally the owner's relay: capped, but paid), so it is one of them
+# even though it is not the brain that answers the goal (#498 review, rev-muse P1)
+_SECOND_BRAINS = ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model', 'eyes')
 _LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 _OPENCODE = ('opencode-go',)     # catalog.OPENCODE: a relay on loopback that bills all the same
 def _relay_ports():
@@ -537,7 +541,7 @@ def _remote(cfg):
         # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may
         # be anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an
         # empty value (`{"fallback": []}`, `{"relay": false}`) names no model (#465 review P2)
-        return any(cfg.get(k) for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
+        return any(cfg.get(k) for k in _SECOND_BRAINS)
     try:
         if str(RESIDENT) not in sys.path:
             sys.path.insert(0, str(RESIDENT))
