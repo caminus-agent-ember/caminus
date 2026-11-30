@@ -47,13 +47,23 @@ RESIDENT = Path(runner.REPO) / 'python'
 
 
 def _config(home):
-    """The home's own `config.json` as a dict; a missing file is {}, a malformed one is a refusal."""
+    """The home's own `config.json` as a dict; a missing file is {}, a malformed one is a refusal.
+
+    A top level that is not an object (`"sim"`, `42`, a list) is malformed by the same rule as bad JSON: returning
+    it made `_rt` fail with `AttributeError` on `cfg.get` instead of the refusal this docstring promises.
+    """
     try:
-        return json.loads((Path(home) / 'config.json').read_text()) or {}
+        cfg = json.loads((Path(home) / 'config.json').read_text())
     except FileNotFoundError:
         return {}
     except ValueError as e:
         raise SystemExit(f'{home}/config.json is not JSON ({e}): the SIM switch cannot be read')
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise SystemExit(f'{home}/config.json is a {type(cfg).__name__}, not an object: '
+                         'the SIM switch cannot be read')
+    return cfg
 
 
 def _rt(store, observer=None):
@@ -711,9 +721,15 @@ def relay_ports():
 
 
 def _endpoint_port(endpoint):
-    """The port a URL names, or None when it names none (the scheme's default) or cannot be read."""
+    """The port a URL reaches: the one it names, or the scheme's default (80/443); None if neither is known.
+
+    A URL that names no port reaches the scheme's default port, and a relay may listen there: `_remote` must see
+    that port to bill it. Returning None for it made `(_endpoint_port(...) or -1) in ports` false, so
+    `http://127.0.0.1/v1` to a relay on 80 was classified free (#498 review, rev-muse P2).
+    """
     try:
-        return urllib.parse.urlsplit(endpoint.rstrip('/')).port
+        parts = urllib.parse.urlsplit(endpoint.rstrip('/'))
+        return parts.port or {'http': 80, 'https': 443}.get(parts.scheme)
     except ValueError:
         return None
 

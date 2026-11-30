@@ -512,6 +512,40 @@ p = subprocess.run([sys.executable, '-I', '-c',
 check(p.returncode == 0 and 'UNREAD True' in p.stdout and 'EMPTY False' in p.stdout,
       f'propose: an unreadable relay bills a loopback endpoint, a known empty one does not '
       f'({p.returncode}; {(p.stdout + p.stderr)[-300:]})')
+# a URL that names no port reaches the scheme's default one, and the relay may listen there: `_endpoint_port`
+# answered None for it, so a loopback `openai:` brain at `http://127.0.0.1/v1` to a relay on 80 was called free
+# (#498 review, rev-muse P2). The known-relay set is pinned here so the check does not depend on this install's
+# own units; a port that is not the relay's must still be free, or the gate becomes noise.
+p = subprocess.run([sys.executable, '-I', '-c',
+                    "import sys; sys.path.insert(0, 'tools/emberlab'); sys.path.insert(0, 'python'); import proposal; "
+                    "proposal._PORTS = frozenset({80, 443}); "
+                    "print('HTTP', proposal._remote({'endpoint': 'http://127.0.0.1/v1'})); "
+                    "print('HTTPS', proposal._remote({'endpoint': 'https://127.0.0.1/v1'})); "
+                    "print('OTHER', proposal._remote({'endpoint': 'http://127.0.0.1:9999/v1'}))"],
+                   cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+check(p.returncode == 0 and 'HTTP True' in p.stdout and 'HTTPS True' in p.stdout and 'OTHER False' in p.stdout,
+      f'propose: an endpoint naming no port is the scheme default, so a relay there bills and another port '
+      f'stays free ({p.returncode}; {(p.stdout + p.stderr)[-300:]})')
+# a `config.json` whose top level is not an object is a refusal, not an `AttributeError` from the first `cfg.get`:
+# `json.loads(...) or {}` let a scalar or a list through, so `propose` died with a traceback instead of a sentence
+# (#498 review, rev-muse P2). A `null` file is an empty config, which is what it always meant.
+bc = S / 'sim-scalar-config'
+r_bc = sim_record(bc)
+for bad in ('"sim"', '42', '[1, 2]'):
+    (bc / 'config.json').write_text(bad)
+    p = lab('propose', '--sim-home', str(bc), '--record', r_bc['id'], '--brain', 'scripted:solve',
+            '--config', '{"sim": false}', '--only', 'read', '--out', str(S / 'propose-scalar-config'))
+    check(p.returncode != 0 and 'Traceback' not in (p.stdout + p.stderr)
+          and f'{bc}/config.json' in (p.stderr + p.stdout)
+          and not (S / 'propose-scalar-config').exists(),
+          f'propose: a config.json of {bad} is refused by name, not a traceback ({p.returncode}; '
+          f'{(p.stdout + p.stderr)[-300:]})')
+(bc / 'config.json').write_text('null')
+p = lab('propose', '--sim-home', str(bc), '--record', r_bc['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--only', 'read', '--out', str(S / 'propose-null-config'))
+check(p.returncode == 0 and report.load(S / 'propose-null-config'),
+      f'propose: a config.json of null is an empty config and the run goes on ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
 # a config the gate cannot read is billed, never a traceback after the plan printed (#498 review, rev-muse P2)
 pm = S / 'propose-malformed-endpoint'
 p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
