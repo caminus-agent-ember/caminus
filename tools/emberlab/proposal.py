@@ -540,8 +540,14 @@ def _remote(cfg):
     if not (isinstance(endpoint, str) and endpoint):
         # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may
         # be anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an
-        # empty value (`{"fallback": []}`, `{"relay": false}`) names no model (#465 review P2)
-        return any(cfg.get(k) for k in _SECOND_BRAINS)
+        # empty value (`{"fallback": []}`, `{"relay": false}`) names no model (#465 review P2).
+        #
+        # An OpenCode plan bills with no endpoint of its own: `model.is_remote` counts that kind alone, and its
+        # relay listens on loopback (#498 review, rev-muse P1). `is_remote` also answers True for a config naming
+        # no model at all (`{"sim": false}` alone: `host=None` is off `_LOOPBACK`); that answer is about a brain
+        # this config does not name, and copying it would bill every scripted run, so the two model-selecting
+        # rules here stand in for it: a second brain, or an OpenCode plan.
+        return any(cfg.get(k) for k in _SECOND_BRAINS) or cfg.get('provider_kind') in _OPENCODE
     try:
         if str(RESIDENT) not in sys.path:
             sys.path.insert(0, str(RESIDENT))
@@ -849,6 +855,15 @@ def cmd_propose(a, run, run_defaults=None):
                         unlocked=' or '.join(f for f in approvals or () if f != '--approve-paid'),
                         approvals=approvals, suite_digest=suite_digest, carried=carried)
     print(plan_text, flush=True)
+    # `--env` is how an arm gets a relay key, and `arms.json` repeats the values as given so `lab.py run --arms`
+    # can re-run the arm from that file alone. The file is 0600, but it is still a plain credential file a `cp` or a
+    # tarball of the folder carries away, so say so with the plan, before a dry run returns: that is the run whose
+    # whole promise is to show what a real one would leave behind (#498 review, rev-muse P2)
+    env_keys = sorted({k for x in arms for k in x.env})
+    if env_keys:
+        print(f"note: {out / 'arms.json'} records the --env values as given ({', '.join(env_keys)}), 0600 and "
+              "readable by this account: pass a relay key through the environment instead where the resident reads "
+              "it (api_key_env)", file=sys.stderr, flush=True)
     missing = approval_missing(a, brains, carried)
     # a dry run's whole promise is the plan: it creates nothing and starts nothing, so a missing approval is a line
     # about what a real run would need, not the command's exit status (#385 review P2)

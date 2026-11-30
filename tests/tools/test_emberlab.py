@@ -389,6 +389,38 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scri
         '--config', '{"sim": false, "eyes": null}', '--only', 'read', '--out', str(pe), '--dry-run')
 check(p.returncode == 0 and 'a real run also needs' not in p.stdout and 'billed through the owner' not in p.stdout,
       f'propose: an eyes key naming no model selects no brain and is not billed ({p.returncode}; {p.stdout[-400:]})')
+# an OpenCode plan bills with no endpoint of its own (`model.is_remote` counts the kind alone), and the no-endpoint
+# branch read only the second-brain keys: the plan called it free and the run started (#498 review, rev-muse P1)
+pk = S / 'propose-opencode-kind'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"provider_kind": "opencode-go", "model": "m"}', '--only', 'read', '--out', str(pk))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pk.exists(),
+      f'propose: a --config naming an OpenCode plan over a scripted brain is billed, so it needs --approve-paid '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"provider_kind": "opencode-go", "model": "m"}', '--only', 'read', '--out', str(pk), '--dry-run')
+check(p.returncode == 0 and 'billed through the owner' in p.stdout and '- config selects: --config (model, provider_kind)'
+      in p.stdout and 'nothing billed' not in p.stdout,
+      f'propose: the plan names the OpenCode config as billed ({p.returncode}; {p.stdout[-400:]})')
+# and the plain `{"sim": false}` arm beside a scripted brain stays free: `model.is_remote({})` answers True for a
+# config naming no model, and copying that answer would bill every scripted run
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--only', 'read', '--out', str(pk), '--dry-run')
+check(p.returncode == 0 and 'billed through the owner' not in p.stdout and 'a real run also needs' not in p.stdout,
+      f'propose: a sim-only config beside a scripted brain is not billed ({p.returncode}; {p.stdout[-400:]})')
+# `arms.json` repeats the --env values so `lab.py run --arms` can re-run the arm from that file alone; the values are
+# still a credential file, so the command says where they went (#498 review, rev-muse P2)
+pv = S / 'propose-env-note'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--env', '{"RELAY_KEY": "s3cret"}', '--only', 'read', '--out', str(pv),
+        '--dry-run')
+check(p.returncode == 0 and 'RELAY_KEY' in p.stderr and 'arms.json' in p.stderr and 's3cret' not in p.stderr,
+      f'propose: an --env value is announced as going into arms.json, by key and never by value ({p.returncode}; '
+      f'{p.stderr[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--only', 'read', '--out', str(pv), '--dry-run')
+check(p.returncode == 0 and 'arms.json' not in p.stderr,
+      f'propose: without --env there is nothing to announce ({p.returncode}; {p.stderr[-300:]})')
 # `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
 # a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
 pc = S / 'propose-carried'
