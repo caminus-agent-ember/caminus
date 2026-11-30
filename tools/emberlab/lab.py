@@ -50,17 +50,6 @@ import sessions                # noqa: E402
 def cmd_run(a):
     suite = runner.load_suite(a.suite)
     arms = runner.load_arms(a.arm, a.arms)
-    # `--arms` naming a folder `propose` claimed makes this run reuse that folder's ids, and each run's
-    # `host.fresh` rmtrees the folder a same-id run is using: a run started by hand had no way to notice the
-    # `propose` that owns it, so it ran and billed alongside it (#498 review, rev-muse P2-2). Take the same
-    # lock the claim takes. `propose` sets `lock_held`: it holds the lock itself and starts its runs here.
-    # A hand-written arm map is not a claimed folder and stays as shareable as before.
-    # the fd stays referenced for the whole run: closing it would release the flock the moment the claim ended
-    folder_lock = None
-    if a.arms and not getattr(a, 'lock_held', False) and proposal_mod.is_folder_identity(a.arms):
-        folder_lock, busy = proposal_mod.claim_lock(a.arms, 'run')
-        if busy:
-            raise SystemExit(busy)
     bs = [brains_mod.parse(s, a.parallel) for s in a.brain]
     # an `openai:URL` brain with no `#MODEL` labels itself `?@URL` until its endpoint is asked, and that label is
     # in every run id and in plan.json: ask first, so both name the model that answers (#385 review P2)
@@ -77,6 +66,21 @@ def cmd_run(a):
     if why:
         raise SystemExit(why)
     out = Path(a.out).resolve()
+    # The folder that can collide is `--out`, not `--arms`: a run id is task.brain.arm.rN, `runner.execute`
+    # calls `host.fresh(out/'runs'/id)` which rmtrees it, and `done` is read once from `out/results.jsonl`.
+    # A `propose` holds the lock on its folder's arms.json from the claim to the observation, so a hand-started
+    # `run` into that same folder reuses the ids of runs that are live and is billed for an interleaved
+    # experiment - whether it named `--arms` or not (#498 review, rev-muse P2-2, then my own read found the
+    # `--arms`-only key left the bare `--out` door open). Take the same lock on `out/arms.json`: a folder
+    # `propose` claimed holds one, an unclaimed folder has none and stays as shareable as before.
+    # `propose` sets `lock_held`: it already holds the lock and a second flock on a second open file
+    # description of the same file would deadlock this command against itself. `folder_lock` keeps the fd
+    # referenced for the whole run: closing it would drop the lock the moment the check passed.
+    folder_lock = None
+    if not getattr(a, 'lock_held', False) and proposal_mod.is_folder_identity(out / 'arms.json'):
+        folder_lock, busy = proposal_mod.claim_lock(out / 'arms.json', 'run')
+        if busy:
+            raise SystemExit(busy)
     out.mkdir(parents=True, exist_ok=True)
     host = hosts_mod.make(host_kind, out, runner.REPO)
     only = [k for k in (a.only or '').split(',') if k] or None

@@ -1209,10 +1209,12 @@ except SystemExit as e:
 check('a run ended in error' in err14 and while_running and 'locked by another' in while_running[0]
       and proposal.load_record(ph, r14['id'])['status'] == 'proposed',
       f'propose: the folder stays locked while its arms run, so a second command cannot join ({while_running!r})')
-# the lock only guarded `propose`: a `lab.py run --arms <folder>/arms.json` started by hand read the same ids the
-# claim's runs were using, and each run's `host.fresh` rmtreed the folder of the same-id run, so the owner was billed
-# for an experiment a second command was interleaved into (#498 review, rev-muse P2-2). `run` takes the same lock
-# when its `--arms` names a claimed folder; a hand-written arm map has no `arms` key and stays shareable.
+# the lock only guarded `propose`: a `lab.py run` into the same folder read the same ids the claim's runs were
+# using, and each run's `host.fresh` rmtreed the folder of the same-id run, so the owner was billed for an
+# experiment a second command was interleaved into (#498 review, rev-muse P2-2). The first fix keyed the lock on
+# `--arms`, and a bare `run --out <that folder>` (no `--arms` at all) still ran: the collision is the *out*
+# folder, since the run ids live in it. `run` now locks `<out>/arms.json`; a folder `propose` never claimed has
+# no such file and stays shareable.
 r_lock = sim_record(ph, status='proposed')
 locked_folder = S / 'run-locked'
 locked_folder.mkdir(parents=True, exist_ok=True)
@@ -1223,16 +1225,27 @@ check(why_lock == '' and proposal.is_folder_identity(locked_folder / 'arms.json'
 held_run, busy_run = proposal.claim_lock(locked_folder / 'arms.json')
 hand_out = S / 'run-locked-hand'
 p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(locked_folder / 'arms.json'),
-        '--only', 'read', '--out', str(hand_out))
+        '--only', 'read', '--out', str(locked_folder))
 check(held_run != -1 and busy_run == '' and p.returncode != 0 and 'locked by another' in (p.stderr + p.stdout)
-      and '`run`' in (p.stderr + p.stdout) and not (hand_out / 'results.jsonl').exists(),
+      and '`run`' in (p.stderr + p.stdout) and not (locked_folder / 'results.jsonl').exists(),
       f'propose: `run --arms` over a folder another command holds is refused, and writes no rows '
       f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
-os.close(held_run)
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read', '--out', str(locked_folder))
+check(p.returncode != 0 and 'locked by another' in (p.stderr + p.stdout)
+      and not (locked_folder / 'results.jsonl').exists(),
+      f'propose: a bare `run --out` into a held folder is refused too: the ids live in the out folder, so '
+      f'`--arms` was the wrong key ({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+# the key is the out folder, not the arms file: a run over the same claimed arms into a *fresh* folder is the
+# ordinary `run --arms` case and stays allowed, so the fix narrowed nothing it did not need to.
 p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(locked_folder / 'arms.json'),
         '--only', 'read', '--out', str(hand_out))
 check(p.returncode == 0 and (hand_out / 'results.jsonl').exists(),
-      f'propose: the same `run --arms` goes through once the lock is closed ({p.returncode}; '
+      f'propose: a run over the same arms into a fresh --out is still allowed while the folder holds its lock '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+os.close(held_run)
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--only', 'read', '--out', str(locked_folder))
+check(p.returncode == 0 and (locked_folder / 'results.jsonl').exists(),
+      f'propose: the same `run` goes through once the lock is closed ({p.returncode}; '
       f'{(p.stderr + p.stdout)[-300:]})')
 # an `openai:URL` brain with no #MODEL is asked for the model it lists before any identity is built: its label used to
 # be `?@URL`, so a model swapped between an errored run and its rerun passed arms_mismatch and the folder never named
