@@ -555,6 +555,74 @@ class Delegate(Resident):
             self.assertIn('Nothing is left to give another child',str(caught.exception))
         finally:rt.mail.close();rt.store.close()
 
+    def test_what_running_siblings_reserved_is_not_offered_to_a_new_child(self):
+        # the total was checked against what had been *spent*, not what running siblings could still spend: with
+        # $2.00 and nothing spent, two starts before either spent each took the whole remainder as its cap, so their
+        # combined draw could be $3.00 of a $2.00 budget (#382 review, rev-muse P2). An open row's unspent cap is
+        # reserved, and only the rest is offered.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            rt.config['delegate_total_usd']=2.0
+            parent=rt.store.enqueue('p')
+            running=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(running,parent,'','','worker',1.5)
+            out=delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
+            self.assertAlmostEqual(out['cap_usd'],.5,places=6,
+                                   msg='the sibling has $1.50 of the $2.00 reserved, so $0.50 is left to offer')
+            started=[e for e in rt.store.events() if e['kind']=='delegate_started'][-1]
+            self.assertAlmostEqual(started['data']['spent_before'],0.0,places=6)
+            # the reservation is not a second charge: the sibling's spend is already in the total, and only what it
+            # has not spent is held, so spending its reserve does not shrink the offer twice - $1.50 spent plus
+            # $0.50 promised is the whole $2.00, so there is nothing left to offer and the start refuses
+            rt.store.delegate_spend(running,1.5,0.0)
+            with self.assertRaises(ValueError) as caught:
+                delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
+            self.assertIn('reserved by children still running',str(caught.exception))
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_sibling_that_reserved_the_whole_budget_refuses_the_next_child_and_says_so(self):
+        # the refusal must name the reserved dollars, or "nothing is left" reads as a wrong sum when the total shows
+        # it unspent: the money is promised to a child still running (#382 review, rev-muse P2).
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            rt.config['delegate_total_usd']=2.0
+            parent=rt.store.enqueue('p')
+            still_running=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(still_running,parent,'','','worker',2.0)
+            with self.assertRaises(ValueError) as caught:
+                delegate.start(rt,parent,dict(task='t',done_check='d'),
+                               prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
+            msg=str(caught.exception)
+            self.assertIn('reserved by children still running',msg)
+            self.assertIn('$2.0000',msg,'the figure is the whole budget, held by the running sibling')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_store_that_cannot_say_whether_the_parent_went_away_stops_the_child(self):
+        # parent_gone() returned False on a sqlite error, so a locked or corrupt store read as "the parent is still
+        # alive" and the child spent its whole cap with no cancel signal where pausing fails safer (#382 review,
+        # rev-muse P2).
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',.5)
+            seen={}
+            def run(target=None,stop=None,**kw):
+                seen['stop']=stop() if stop else None
+                if seen['stop']:
+                    rt.store.update(target,state='paused',error='its parent could not be read')
+            with unittest.mock.patch.object(rt.store,'pending_request',side_effect=sqlite3.OperationalError('locked')):
+                with unittest.mock.patch.object(rt,'run',side_effect=run):
+                    report=delegate.run_child(rt,parent,dict(child=child,role='worker',cap_usd=.5))
+            self.assertTrue(seen['stop'],'a store that cannot answer is not a parent known to be alive')
+            self.assertEqual(report['outcome'],'incomplete','it is stopped, not blamed for failing')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_sweep_close_writes_the_corrected_spend_into_the_columns(self):
         # the sweep's crash-window correction reached only the report JSON, while `total()` and `workers()` read the
         # delegates columns: money recovered from spend.json never counted toward the parent's total or the panel

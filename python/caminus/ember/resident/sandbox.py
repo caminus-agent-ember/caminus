@@ -824,7 +824,8 @@ def sweep(rt):
 def _delegate_box_gone(rt, gid):
     """True when gid is a delegate child whose row is closed as anything but `completed`: its box is garbage.
 
-    A completed child keeps its box as an ordinary finished goal does, and one whose row is still open is running
-    (or was swept into its close a moment ago): both keep theirs. A missing row is not a child at all."""
+    A completed child is never ended by this clause: its goal's own state decides, exactly as for any other goal,
+    and `sweep`'s first test has already answered it. One whose row is still open is running (or was swept into its
+    close a moment ago), so it keeps its box here. A missing row is not a child at all."""
     row = rt.store.db.execute("SELECT outcome FROM delegates WHERE child=?", (gid,)).fetchone()
     return bool(row is not None and row[0] and row[0] != 'completed')

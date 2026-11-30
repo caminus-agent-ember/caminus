@@ -411,19 +411,28 @@ def start(rt, parent, args, prepared=None):
                          'reports arrive first; do the rest yourself, or delegate again once one finishes' % limit)
     budget = _money(rt, 'delegate_total_usd')
     spent = total(rt, parent)
+    # What the running siblings may still spend is not in `total()`: it counts dollars spent, not dollars promised.
+    # Two starts before either spends both read the same unspent budget and each took the whole remainder, so two
+    # $1.50 caps could draw $3.00 of a $2.00 total (#382 review, rev-muse P2). Reserve each open row's unspent cap
+    # and take it off the remainder; the row's own spend is already in `total()`, so only the part it has not spent
+    # is held here, and a row over its cap holds nothing.
+    held = float(rt.store.db.execute(
+        'SELECT coalesce(sum(max(cap_usd - coalesce(spend_usd,0) - coalesce(allowance_usd,0), 0)), 0) '
+        "FROM delegates WHERE parent=? AND ifnull(outcome,'')=''", (parent,)).fetchone()[0] or 0.0)
     drawn = rt.store.db.execute('SELECT count(*) FROM delegates WHERE parent=?', (parent,)).fetchone()[0]
     # say what the caller cannot see from the per-call schema: the budget is the goal's lifetime, and how many
     # children have already drawn on it. A sentence that only says "nothing is left to give another child" reads as
     # a per-call limit that was spent by this call (#382 review, rev-muse P2).
-    refuse = ('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f: that budget is for this '
-              'goal in total, not per child, and %d child(ren) have already drawn on it. Nothing is left to give '
-              'another child: raise delegate_total_usd, or do the rest yourself') % (spent, budget, drawn)
+    refuse = ('this goal\'s delegate children have used $%.4f of delegate_total_usd $%.4f%s: that budget is for '
+              'this goal in total, not per child, and %d child(ren) have already drawn on it. Nothing is left to '
+              'give another child: raise delegate_total_usd, or do the rest yourself'
+              ) % (spent, budget, ' ($%.4f of it reserved by children still running)' % held if held else '', drawn)
     if spent >= budget:
         raise ValueError(refuse)
     # the total caps the sum, so the child's cap is also what is left of it: with $1.99 of $2.00 spent a new $0.50
-    # child could reach about twice the budget (#382 review, P1)
+    # child could reach about twice the budget (#382 review, P1). What running siblings have reserved is not left.
     asked = p['cap_usd']
-    cap = min(asked, round(budget - spent, 6))
+    cap = min(asked, round(budget - spent - held, 6))
     if cap <= 0:
         raise ValueError(refuse)
     p['cap_usd'] = cap
@@ -486,12 +495,16 @@ def run_child(rt, parent, job):
         (#382 review, P1)."""
         if daemon_stop and daemon_stop():
             return True
-        if _state(rt, parent) in ('cancelled', 'paused', 'error'):
-            return True
         try:
+            if _state(rt, parent) in ('cancelled', 'paused', 'error'):
+                return True
             return rt.store.pending_request(parent, 'pause') is not None
         except sqlite3.Error:
-            return False                   # a store that cannot answer this is not a goal that went away
+            # Fail closed (#382 review, rev-muse P2): a store that cannot say whether the parent went away is not a
+            # parent known to be alive. Stopping pauses this child and reports it `incomplete`; its own cap is not
+            # spent on work the parent may already have cancelled. The old `return False` gave a locked or corrupt
+            # store the benefit of the doubt for the child's whole cap.
+            return True
 
     try:
         rt.run(target=child, stop=parent_gone)
