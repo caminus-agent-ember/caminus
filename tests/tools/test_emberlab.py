@@ -457,6 +457,65 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'open
         '--out', str(pe2), '--dry-run')
 check(p.returncode == 0 and 'billed through the owner' in p.stdout and not pe2.exists(),
       f'propose: a loopback openai brain whose config names eyes is billed ({p.returncode}; {p.stdout[-400:]})')
+# the gate must answer, not crash: a checkout without the resident package made `import proposal` (and so
+# `lab.py --help`) die at import, because the relay's ports were read there (#498 review, rev-muse P1)
+lc = S / 'lab-copy'
+shutil.copytree(ROOT / 'tools/emberlab', lc / 'tools' / 'emberlab')
+p = subprocess.run([sys.executable, '-I', str(lc / 'tools/emberlab/lab.py'), '--help'],
+                   capture_output=True, text=True, timeout=120)
+check(p.returncode == 0 and 'usage' in p.stdout.lower(),
+      f'propose: lab.py --help works in a checkout with no python/ beside it ({p.returncode}; {p.stderr[-300:]})')
+p = subprocess.run([sys.executable, '-I', '-c',
+                    "import sys; sys.path.insert(0, 'tools/emberlab'); import proposal; "
+                    "print('PORTS', proposal.relay_ports())"], cwd=str(lc), capture_output=True, text=True, timeout=120)
+check(p.returncode == 0 and 'PORTS None' in p.stdout,
+      f'propose: an unreadable relay answers None instead of raising at import ({p.returncode}; '
+      f'{(p.stdout + p.stderr)[-300:]})')
+# and an install that cannot say which ports are the relay must bill a loopback endpoint: it may be the relay
+p = subprocess.run([sys.executable, '-I', '-c',
+                    "import sys; sys.path.insert(0, 'tools/emberlab'); sys.path.insert(0, 'python'); import proposal; "
+                    "proposal._PORTS = None; "
+                    "print('UNREAD', proposal._remote({'endpoint': 'http://127.0.0.1:9/v1'})); "
+                    "proposal._PORTS = frozenset(); "
+                    "print('EMPTY', proposal._remote({'endpoint': 'http://127.0.0.1:9/v1'}))"],
+                   cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+check(p.returncode == 0 and 'UNREAD True' in p.stdout and 'EMPTY False' in p.stdout,
+      f'propose: an unreadable relay bills a loopback endpoint, a known empty one does not '
+      f'({p.returncode}; {(p.stdout + p.stderr)[-300:]})')
+# a config the gate cannot read is billed, never a traceback after the plan printed (#498 review, rev-muse P2)
+pm = S / 'propose-malformed-endpoint'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://[::1/v1"}', '--only', 'read', '--out', str(pm), '--dry-run')
+check(p.returncode == 0 and 'Traceback' not in (p.stdout + p.stderr) and 'billed through the owner' in p.stdout,
+      f'propose: an endpoint no URL parser reads is billed rather than raising ({p.returncode}; '
+      f'{(p.stdout + p.stderr)[-400:]})')
+# a folder that refuses to unlink the claim's temp file still answers the claim (#498 review, rev-muse P2)
+# The probe is a file, not `-c`: a one-line `-c` cannot hold a `def`, and the claim under test needs both
+# `os.link` and `Path.unlink` to fail while the fallback create still works.
+cu = S / 'claim-unlink-probe.py'
+cu.write_text(
+    "import os, pathlib, sys\n"
+    "sys.path.insert(0, 'tools/emberlab')\n"
+    "import proposal\n"
+    "d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True)\n"
+    "real_link = os.link\n"
+    "real_unlink = pathlib.Path.unlink\n"
+    "def bad_link(*a, **k):\n"
+    "    raise OSError(13, 'no link')\n"
+    "def bad_unlink(self, *a, **k):\n"
+    "    raise PermissionError(13, 'no unlink')\n"
+    "os.link = bad_link\n"
+    "pathlib.Path.unlink = bad_unlink\n"
+    "try:\n"
+    "    print('CLAIM', repr(proposal.claim_folder(d / 'arms.json', {'sim': False})))\n"
+    "finally:\n"
+    "    os.link = real_link\n"
+    "    pathlib.Path.unlink = real_unlink\n")
+p = subprocess.run([sys.executable, '-I', str(cu), str(S / 'claim-unlink')],
+                   cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+check(p.returncode == 0 and "CLAIM ''" in p.stdout and 'Traceback' not in p.stderr,
+      f'propose: a temp file the folder refuses to unlink does not mask the claim ({p.returncode}; '
+      f'{(p.stdout + p.stderr)[-300:]})')
 # `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
 # a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
 pc = S / 'propose-carried'

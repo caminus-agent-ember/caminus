@@ -438,7 +438,9 @@ def claim_folder(arms_file, spec):
     finally:
         try:
             tmp.unlink()
-        except FileNotFoundError:
+        except OSError:
+            # the temp file is a detail of the claim: a folder that refuses the unlink must not mask the answer
+            # the caller asked for (a claim, or the reason it is not one) behind its own traceback (#498 review, P2)
             pass
     # this command writes the file whole or not at all, so a file that is not JSON was made by something else.
     # One race is ours, though: on a filesystem without hard links the fallback creates the name first and
@@ -508,30 +510,46 @@ def _second(cfg):
     return cfg.get('judge_model') == 'advisor'
 
 
-def _relay_ports():
-    """Ports on this machine a key relay listens on (or would, by default), per `caminus ember relay`.
+_UNREAD = object()
+_PORTS = _UNREAD
+
+
+def relay_ports():
+    """The ports on this machine a key relay listens on (or would, by default), per `caminus ember relay`; None if
+    this install cannot say.
 
     The relay billing lives behind `caminus ember relay status`/`installed`, which reads the owner's systemd units:
     the lab asks that module rather than keeping its own list of ports. Its imports (`http.server`, `ssl`, the
-    catalog) are the standard library and this checkout. An installation this cannot read is refused rather than
-    guessed at, because a port wrongly called free is a run that bills with no approval (`_remote` in that case
-    treats every endpoint as billed: the cautious answer, since the gate exists to ask, not to allow).
+    catalog) are the standard library and this checkout.
+
+    Read on first use, not at import: a checkout or deployment without the resident package (`python/`) made
+    `import proposal` - and therefore `lab.py --help`, `run` and `propose` - die with a traceback before any gate
+    ran (#498 review, rev-muse P1). A module this cannot import, or that raises on import, answers None, and
+    `_remote` reads that as "a loopback endpoint may be the relay: bill it", the cautious direction: a port wrongly
+    called free is a run that bills with no approval, and the gate exists to ask, not to allow.
+
+    Memoised: an answer read once per process is the one the plan and the runs were classified with.
     """
+    global _PORTS
+    if _PORTS is not _UNREAD:
+        return _PORTS
+    _PORTS = None                       # the cautious answer while (or if) the import fails
     if str(RESIDENT) not in sys.path:
         sys.path.insert(0, str(RESIDENT))
-    from caminus.ember import relay
-    ports = {v['port'] for v in relay.PROVIDERS.values()}
-    for provider in relay.PROVIDERS:
-        try:
-            unit = relay.installed(provider)
-        except (OSError, KeyError, ValueError):
-            unit = None
-        if unit and unit.get('port'):
-            ports.add(int(unit['port']))
-    return frozenset(ports)
-
-
-RELAY_PORTS = _relay_ports()
+    try:
+        from caminus.ember import relay
+        ports = {v['port'] for v in relay.PROVIDERS.values()}
+        for provider in relay.PROVIDERS:
+            try:
+                unit = relay.installed(provider)
+            except (OSError, KeyError, ValueError):
+                unit = None
+            if unit and unit.get('port'):
+                ports.add(int(unit['port']))
+    except (ImportError, OSError, AttributeError, KeyError, ValueError, TypeError):
+        return None
+    _PORTS = frozenset(ports)
+    return _PORTS
 
 
 def _endpoint_port(endpoint):
@@ -574,18 +592,27 @@ def _remote(cfg):
         # everything free
         model_mod = None
     if model_mod is not None:
-        paid = model_mod.is_remote(cfg)
+        try:
+            paid = model_mod.is_remote(cfg)
+        except Exception:            # a config it cannot read (bad URL, a key of the wrong type) is not a free run
+            return True              # (#498 review, rev-muse P2: the plan printed, then the gate raised)
     else:
-        host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
+        try:
+            host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
+        except ValueError:
+            return True                      # not a URL this can read: assume the cautious answer
         paid = host not in _LOOPBACK or bool(cfg.get('relay')) or cfg.get('provider_kind') in _OPENCODE
     if not paid:
         try:
             host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
         except ValueError:
             return True                      # not a URL this can read: assume the cautious answer
-        port = _endpoint_port(endpoint)
-        if host in _LOOPBACK and port is not None and port in RELAY_PORTS:
-            return True                      # a loopback port is the owner's key relay: it bills
+        if host in _LOOPBACK:
+            ports = relay_ports()
+            # an install whose relay this cannot read (None) may have a relay on that port: bill it, the cautious
+            # answer (#498 review, rev-muse P1)
+            if ports is None or (_endpoint_port(endpoint) or -1) in ports:
+                return True                  # a loopback port is (or may be) the owner's key relay: it bills
     return paid
 
 
