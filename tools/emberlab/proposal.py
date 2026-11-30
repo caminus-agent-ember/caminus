@@ -489,6 +489,25 @@ _BRAIN_KEYS = ('model', 'endpoint', 'provider', 'provider_kind', 'api', 'relay',
 _SECOND_BRAINS = ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model', 'eyes')
 _LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 _OPENCODE = ('opencode-go',)     # catalog.OPENCODE: a relay on loopback that bills all the same
+
+
+def _second(cfg):
+    """Whether `cfg` names a second model, one whose endpoint this gate cannot see.
+
+    These keys are about a *different* model than `endpoint` describes - the `eyes` model bills every image, the
+    advisor answers to a person, a fallback and a provider table name brains of their own - so they decide "billed"
+    whichever branch `_remote` would otherwise take. They used to answer only in the no-endpoint branch, and
+    `_merged` gives every `openai:` brain an endpoint (its own url), so a loopback-brain run that also named `eyes`
+    or `judge_model: advisor` slipped through (#498 review, rev-muse P1s).
+
+    `judge_model` is read by value: only `'advisor'` moves the judge onto the paid advisor (`judge.py:325`); any
+    other value keeps it on the agent's own model, so a scripted or local judge stays free.
+    """
+    if any(cfg.get(k) for k in _SECOND_BRAINS):
+        return True
+    return cfg.get('judge_model') == 'advisor'
+
+
 def _relay_ports():
     """Ports on this machine a key relay listens on (or would, by default), per `caminus ember relay`.
 
@@ -537,17 +556,15 @@ def _remote(cfg):
     key at all. `RELAY_PORTS` is the relay's own list of those ports (#498 review P2-2).
     """
     endpoint = cfg.get('endpoint')
+    # a second brain decides "billed" on both branches: `_merged` gives every `openai:` brain an endpoint of its
+    # own, so a loopback-brain run that also named `eyes` or `judge_model: advisor` used to pass free (#498 review,
+    # rev-muse P1s)
+    if _second(cfg):
+        return True
     if not (isinstance(endpoint, str) and endpoint):
-        # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may
-        # be anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an
-        # empty value (`{"fallback": []}`, `{"relay": false}`) names no model (#465 review P2).
-        #
-        # An OpenCode plan bills with no endpoint of its own: `model.is_remote` counts that kind alone, and its
-        # relay listens on loopback (#498 review, rev-muse P1). `is_remote` also answers True for a config naming
-        # no model at all (`{"sim": false}` alone: `host=None` is off `_LOOPBACK`); that answer is about a brain
-        # this config does not name, and copying it would bill every scripted run, so the two model-selecting
-        # rules here stand in for it: a second brain, or an OpenCode plan.
-        return any(cfg.get(k) for k in _SECOND_BRAINS) or cfg.get('provider_kind') in _OPENCODE
+        # no endpoint at all: an OpenCode plan still bills (its relay listens on loopback), and a config naming no
+        # model is free, which is why `model.is_remote`'s answer for it is not copied here
+        return cfg.get('provider_kind') in _OPENCODE
     try:
         if str(RESIDENT) not in sys.path:
             sys.path.insert(0, str(RESIDENT))

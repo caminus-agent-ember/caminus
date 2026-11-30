@@ -421,6 +421,42 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scri
         '--config', '{"sim": false}', '--only', 'read', '--out', str(pv), '--dry-run')
 check(p.returncode == 0 and 'arms.json' not in p.stderr,
       f'propose: without --env there is nothing to announce ({p.returncode}; {p.stderr[-300:]})')
+
+# `judge_model: "advisor"` runs the judge paid from the advisor's daily budget (`judge.py:325`), so it is a second brain
+# like `eyes`; the gate read only the brain answering the goal, and with an endpoint present it never reached the
+# second-brain keys at all (#498 review, rev-muse P1)
+pj = S / 'propose-judge-advisor'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1", "judge_model": "advisor"}', '--only', 'read',
+        '--out', str(pj))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pj.exists(),
+      f'propose: a --config putting the judge on the paid advisor is billed, so it needs --approve-paid '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1", "judge_model": "advisor"}', '--only', 'read',
+        '--out', str(pj), '--dry-run')
+check(p.returncode == 0 and '- config selects: --config (endpoint, judge_model)' in p.stdout
+      and 'billed through the owner' in p.stdout and 'nothing billed' not in p.stdout,
+      f'propose: the plan names judge_model: advisor as billed ({p.returncode}; {p.stdout[-400:]})')
+# any other judge model keeps the judge on the agent's own model (`judge.py:325`), so it selects no second brain
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"judge_model": "scripted"}', '--only', 'read', '--out', str(pj), '--dry-run')
+check(p.returncode == 0 and 'billed through the owner' not in p.stdout and 'a real run also needs' not in p.stdout,
+      f'propose: a judge model that is not the advisor is not billed ({p.returncode}; {p.stdout[-400:]})')
+# the endpoint branch was the hole: `_merged` gives an `openai:` brain an endpoint of its own, so the `eyes` key it
+# carries was never read and a loopback brain billed for every image with the plan saying "approvals: none"
+pe2 = S / 'propose-eyes-endpoint'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"endpoint": "http://127.0.0.1:9/v1", "eyes": {"provider": "anthropic", "model": "m"}}',
+        '--only', 'read', '--out', str(pe2))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pe2.exists(),
+      f'propose: a --config naming an endpoint and eyes is billed, so it needs --approve-paid '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'openai:http://127.0.0.1:9999/v1#m',
+        '--config', '{"eyes": {"provider": "anthropic", "model": "claude-haiku-5-5"}}', '--only', 'read',
+        '--out', str(pe2), '--dry-run')
+check(p.returncode == 0 and 'billed through the owner' in p.stdout and not pe2.exists(),
+      f'propose: a loopback openai brain whose config names eyes is billed ({p.returncode}; {p.stdout[-400:]})')
 # `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
 # a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
 pc = S / 'propose-carried'
