@@ -1232,7 +1232,12 @@ def clock(rt, gid, g):
     runs, and a deadline counted from the enqueue would pause it before its first turn and report `capped` - a
     spend cap its parent never set (#384 review, P1). The cap the parent asked for lives on the delegates row
     (max_seconds); here, at the first tick, the child's deadline becomes now + max_seconds, lowered to its
-    parent's own remaining deadline (a child never outlives its parent's budget)."""
+    parent's own remaining deadline (a child never outlives its parent's budget).
+
+    A parent whose goal was deleted before this first tick is read with the same guard `_parent_state` uses: the
+    child is an orphan, `settle` closes it as such, and reading the parent must not raise `unknown goal` out of the
+    tick (which would mark the child `error` instead) (#384 review, P1). The row is returned unchanged, so
+    `_tick_body`'s orphan check right after this runs instead of a turn being served."""
     row = rt.store.delegate(gid) or {}
     secs, deadline = row.get('max_seconds'), g.get('deadline')
     if not secs or deadline is not None:
@@ -1241,7 +1246,10 @@ def clock(rt, gid, g):
         now = rt.store.goal(gid)               # re-read inside the transaction: another writer settled it first?
         if now['deadline'] is not None:
             return now
-        parent = rt.store.goal(row['parent']) if row.get('parent') else None
+        try:
+            parent = rt.store.goal(row['parent']) if row.get('parent') else None
+        except ValueError:
+            return g                        # the parent's goal is gone: leave the row for settle to close as orphaned
         end = time.time() + float(secs)
         if parent and parent.get('deadline'):
             end = min(end, parent['deadline'])

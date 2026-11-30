@@ -12788,6 +12788,31 @@ for line in sys.stdin:
                                    msg='a child never outlives its parent')
         finally:rt.mail.close();rt.store.close()
 
+    def test_clock_leaves_a_child_of_a_gone_parent_for_settle(self):
+        # #384 review P1: clock read the parent with rt.store.goal(row['parent']), which raises `unknown goal` when
+        # the parent was deleted before the child's first tick (a child has max_seconds and no deadline yet);
+        # tick() caught it and marked the child `error`, where settle/sweep close every other parent-gone path as
+        # paused/orphaned. The row comes back unchanged and settle closes the orphan.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5,max_seconds=30)
+            rt.delegate_caps[child]=0.5
+            rt.delegate_models[child]=rt.model
+            with rt.store.transaction():rt.store.db.execute('DELETE FROM goals WHERE id=?',(parent,))
+            g=rt.store.goal(child)
+            self.assertIsNone(g['deadline'],'the enqueue sets no deadline')
+            self.assertIsNone(delegate.clock(rt,child,g)['deadline'],
+                              'a gone parent is not read out of the tick, so no cap starts')
+            self.assertEqual(rt.store.goal(child)['state'],'queued','and the child is not marked error')
+            self.assertNotIn('delegate_clock',[e['kind'] for e in rt.store.events()])
+            self.assertTrue(delegate.settle(rt),'settle still closes the orphan')
+            self.assertEqual(rt.store.delegate(child)['outcome'],'orphaned')
+            self.assertEqual(rt.store.goal(child)['state'],'paused')
+        finally:rt.mail.close();rt.store.close()
+
     def test_a_pause_lands_on_a_parent_parked_on_its_children(self):
         # #384 review P1: /pause listed queued/working/waiting_model/waiting_user/waiting_root, so a parent parked
         # on a wait=false child (waiting_children) ignored the human's pause until the child settled.
