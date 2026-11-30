@@ -1,5 +1,7 @@
 """The scriptable resident entry point. All execution modes call Runtime.run."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import io
 import json
 import os
@@ -13,7 +15,7 @@ import time
 import uuid
 
 from .runtime import Runtime, EXIT, PAUSED, runtime_lock
-from .store import Store, agent_home, atomic_json
+from .store import Store, agent_home, atomic_json, HUMAN
 from .terminal import alive
 from .mail import Mail
 from . import approval
@@ -27,6 +29,89 @@ from . import export as export_mod
 
 SPEED_FRESH_S = 120   # seconds a measured decode speed stays on the status line while a goal works
 LIVE_POLL_S = 1.0     # the longest a status call waits on a Caminus server's /caminus/status for the live speed
+
+
+@contextmanager
+def config_lock(home):
+    """Hold `config.lock` while a command reads `config.json`, changes one key and writes it back.
+
+    `atomic_json` makes each write all-or-nothing, but two writers that each read the file before the other
+    wrote still lose one update: `agent language --to A` and `--to B` run together, each reads the other key's
+    old value, and the second write reverts the first. The lock is a separate file from `runtime.lock` on
+    purpose: that one is non-blocking and is held by a live daemon for its whole life, and `agent language` is
+    exactly the state it must work in. This one blocks, is held for one read-modify-write, and is created on
+    first write only, so a read-only `agent language` still creates nothing in the home.
+    """
+    with (Path(home) / 'config.lock').open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def config_write(home, base, want):
+    """Write what an op changed in `config.json`, onto a read taken under `config_lock`.
+
+    The lock alone did not stop the lost update it was written for: only `agent language` took it, and every
+    other CLI op read `config.json` once, changed its own key and wrote the whole file back, so two ops that
+    both read before either wrote reverted one another — `agent sim --off` and `agent language --to Chinese`
+    run together left one of the two in the file while both reported their own op had been applied
+    (#390 review, Ember P2).
+
+    `base` is the config the op read, `want` the same dict after its own changes. Only the difference between
+    them is carried onto a read taken now under the lock, so a key another op changed in between survives:
+    this is a three-way merge with the op's own read as the base, not a wholesale overwrite. An op that
+    validates a model or asks a provider for its list still does that outside the lock (a network call under
+    it would stall every other writer), and only the short merge is serialized.
+    """
+    with config_lock(home):
+        fresh = _read_config(home, missing_ok=False)
+        merged = json.loads(json.dumps(fresh))
+        for key in base:
+            if key not in want:
+                merged.pop(key, None)          # (the op removed it)
+        for key, value in want.items():
+            if base.get(key) != value:
+                merged[key] = value            # (the op set or changed it; an untouched key keeps the fresh value)
+        if merged != fresh:
+            atomic_json(home / 'config.json', merged)
+    return merged
+
+
+def write_config_whole(home, cfg):
+    """Write a config this op built from nothing (a new home), under the same lock as every other writer.
+
+    `init` and `create` build the whole file rather than changing one key of a config they read, so there is no
+    read to merge onto; the lock is still taken so an op that settles a key on that home cannot interleave with
+    the create. A resident has no home to settle keys on before it exists, so in practice this is the only
+    writer there is.
+    """
+    with config_lock(home):
+        atomic_json(home / 'config.json', cfg)
+
+
+def _read_config(home, missing_ok):
+    """`config.json` as a dict, refused the same way by every op that reads it.
+
+    `missing_ok` is for the read-only ops that work before `init`: `agent prompt` prints the defaults for a home
+    that has no config yet, so its absence is not an error there. An op that writes (`agent language`) passes
+    False and keeps "run agent init first". A corrupt file or valid JSON of the wrong shape is an error for both:
+    before, `prompt` silently fell back to the defaults while `language` refused, so the two ops could print
+    different languages for the same home.
+    """
+    try:
+        cfg = json.loads((home / 'config.json').read_text())
+    except (FileNotFoundError, OSError):
+        # missing or unreadable: the read-only ops print the defaults, the writing one says how to make a config
+        if missing_ok:
+            return {}
+        raise ValueError('cannot read config.json in %s: run agent init first' % home)
+    except ValueError:
+        raise ValueError('config.json is not valid JSON: fix or remove %s' % (home / 'config.json'))
+    if not isinstance(cfg, dict):
+        raise ValueError('config.json is not a JSON object: fix or remove %s' % (home / 'config.json'))
+    return cfg
 
 
 def _engine_live(home, daemon_alive, opener=None):
@@ -170,6 +255,7 @@ def model_ops(a,home):
     import re as _re
     from . import catalog
     cfg=json.loads((home/'config.json').read_text())
+    base=json.loads(json.dumps(cfg))          # (what this op read: config_write merges its own changes onto a fresh read)
     if a.op=='provider':
         provs=dict(cfg.get('providers') or {})
         if a.action!='list':
@@ -184,11 +270,11 @@ def model_ops(a,home):
                 raise ValueError('no provider named '+a.provider)
             if provs:cfg['providers']=provs
             else:cfg.pop('providers',None)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         emit(dict(providers=provs),a.json);return 0
     if a.op=='models':
         if _local_effort(cfg,keep_level=True):   # (a local server that answers as Caminus is listed as `local`: catalog.providers)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         cat=catalog.load(home)
         if a.refresh or not cat.get('models'):
             cat=catalog.refresh(home,cfg,only=a.provider)
@@ -256,13 +342,13 @@ def model_ops(a,home):
             cfg['effort']=a.level_from_id
         if cfg.get('api')=='openai':
             cfg.pop('api',None)               # openai is the default transport
-        atomic_json(home/'config.json',cfg)
+        cfg=config_write(home,base,cfg)
         emit(dict(current=_current(cfg),entry=entry,note=note),a.json);return 0
     if a.op=='effort':
         # one scale on every brain (none .. max); the model runs each level as its nearest (effort.py)
         from . import effort as eff
         if _local_effort(cfg,keep_level=True):
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         line=eff.line(cfg)
         levels=list(eff.LEVELS) if line else []
         before=eff.template_line(cfg,cfg.get('effort') or eff.default_level(cfg))
@@ -276,7 +362,7 @@ def model_ops(a,home):
                 raise ValueError('effort is one of %s, or default' % ', '.join(eff.LEVELS))
             else:
                 cfg['effort']=level
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
         current=cfg.get('effort') or eff.default_level(cfg)
         runs=eff.runs_as(cfg,current) if current else ''
         summary='effort %s%s' % (current or "the model's default",
@@ -299,7 +385,7 @@ def model_ops(a,home):
 def parser():
     ap=argparse.ArgumentParser(prog='caminus ember agent')
     sub=ap.add_subparsers(dest='op',required=True)
-    for op in ('init','create','memory','run','once','send','status','events','stream','resume','cancel','compact','unit','start','stop','peers','message','mail','discover','prompt','heartbeat','advisor','eyes','fallback','mcp','provider','models','model','effort','update','pause','studio','queue','plan','unsend','interrupt','btw','theme','export','diff','rewind','github','advise','remove','restore','sim','reflect'):
+    for op in ('init','create','memory','run','once','send','status','events','stream','resume','cancel','compact','unit','start','stop','peers','message','mail','discover','prompt','heartbeat','advisor','eyes','fallback','mcp','provider','models','model','effort','update','pause','studio','queue','plan','unsend','interrupt','btw','theme','export','diff','rewind','github','advise','remove','restore','sim','reflect','language'):
         p=sub.add_parser(op)
         p.add_argument('name',**(dict(nargs='?',help='the session to restore; none lists the closed ones') if op=='restore' else {}))
         p.add_argument('--home',help='agent-side home; use an isolated directory for tests')
@@ -356,6 +442,11 @@ def parser():
             p.add_argument('--budget-usd',type=float,help='dollars per day the fallback may spend on work (default 1.00)')
             p.add_argument('--down-seconds',type=float,help='how long a failed primary is left alone (default 60)')
             p.add_argument('--off',action='store_true')
+        if op=='language':
+            p.add_argument('--to',metavar='LANGUAGE',help='the language the owner works in, e.g. English, Chinese, '
+                           'Spanish: what the prompt asks and what the drift check holds a reply to')
+            p.add_argument('--auto',action='store_true',help='drop the setting: derive the language from your goals '
+                           'again (English when they cannot tell)')
         if op=='sim':
             p.add_argument('--on',action='store_true',help='write sim true: this session records SIM predictions')
             p.add_argument('--off',action='store_true',help='write sim false: the agent says the log is off instead of recording')
@@ -696,7 +787,7 @@ def main(argv=None,stdin=None):
             from .model import Model
             Model(cfg)
             home.mkdir(mode=0o700)  # refuse existing sessions, including partial ones
-            atomic_json(home/'config.json',cfg)
+            write_config_whole(home,cfg)
             (home/'MEMORY.md').write_text('# Persistent memory\n\nKeep durable facts and links to your work here.\n')
             (home/'IDENTITY.md').write_text(f'# {a.name}\n\nYou are the resident agent whose home is this directory.\n')
             store=Store(home);store.close()
@@ -709,11 +800,20 @@ def main(argv=None,stdin=None):
             emit(discover(home,a.topic,a.query),True)
             return 0
         if a.op=='prompt':
-            try:
-                sim_on=bool(json.loads((home/'config.json').read_text()).get('sim',True))
-            except (OSError,ValueError):
-                sim_on=True
-            value=render_prompt(home,sim=sim_on)
+            # The same read `agent language` makes, so the two ops cannot disagree about the language for the
+            # same home: a corrupt config is refused by both (before, this op fell back to the defaults and
+            # printed English while `language` reported the error —). A home with no config yet
+            # still prints the defaults, which is what `prompt` is for before `init`.
+            # `from_home` is `language.owner` for a caller with no runtime; the two must name one language for one
+            # home (both read config `language`, then the same `_GOALS` window through `derive`), and
+            # `test_the_prompt_op_and_a_live_session_name_the_same_language` reads one home through both.
+            from . import language
+            # One read of config.json for both: `sim` and the language must come from the same snapshot, and a
+            # second read inside `from_home` could see a different file.
+            cfg=_read_config(home,missing_ok=True)
+            sim_on=bool(cfg.get('sim',True))
+            who=language.from_home(home,cfg)
+            value=render_prompt(home,sim=sim_on,language=who['name'],source=who['source'])
             emit(dict(prompt=value),True) if a.json else print(value)
             return 0
         if a.op=='init':
@@ -745,7 +845,7 @@ def main(argv=None,stdin=None):
             mail=Mail(cfg)
             try:mail.register(home)
             finally:mail.close()
-            atomic_json(home/'config.json',cfg)
+            write_config_whole(home,cfg)
             for name,text in (('MEMORY.md','# Persistent memory\n\nKeep durable facts and links to your work here.\n'),
                               ('IDENTITY.md',f'# {a.name}\n\nYou are the resident agent whose home is this directory.\n')):
                 p=home/name
@@ -809,6 +909,69 @@ def main(argv=None,stdin=None):
                 subprocess.run(['systemctl','--user','stop',unit],env=env,check=True)
             emit(dict(name=a.name,unit=unit,started=a.op=='start'),a.json)
             return 0
+        if a.op=='language':
+            # The owner's language (issue #354): the prompt names it, and the per-turn check holds a reply to it.
+            # Reads go through language.from_home (config, then the store mode=ro), so this op creates nothing,
+            # like `agent prompt`: before, it opened the Store first and an initialized home whose store had been
+            # moved was handed an empty agent.sqlite3 back as a side effect of reading a setting.
+            from . import language
+            # This op writes `language`, so a config it cannot read is an error rather than a fallback that
+            # would overwrite whatever the file held; `_read_config` gives `agent prompt` the same refusal for
+            # the same corruption, so the two ops agree about one home.
+            cfg=_read_config(home,missing_ok=False)
+            base=json.loads(json.dumps(cfg))      # (what this op read: config_write merges onto a fresh read)
+            if a.to is not None and a.auto:
+                # Asked first: `--to '' --auto` is a contradiction about what the command is for, and answering it
+                # with the blank-name error named the less likely mistake. Whatever the name is, both
+                # flags together is the thing to say.
+                raise ValueError('use --to NAME or --auto, not both')
+            if a.to is not None and not a.to.strip():
+                # `--to ''` is falsy, so it used to skip both writes and print a derived answer while an old
+                # `language` key stayed in config.json, disagreeing with the display: say so.
+                # One block for both the refusal and the write: as two back-to-back `if a.to is not None:`
+                # blocks, a later edit to the first would read as guarding both.
+                raise ValueError('--to needs a language name; use --auto to drop the setting')
+            if a.to is not None or a.auto:
+                # The read above is only for the refusal. The write merges onto a fresh read taken under the
+                # lock (config_write), so a key another op settled after this read is kept instead of
+                # reverted to what it held before that op ran.
+                if a.to is not None:
+                    cfg['language']=a.to.strip()
+                else:
+                    cfg.pop('language',None)
+                cfg=config_write(home,base,cfg)
+            # The config this op already read and wrote, not a second read of the file: another writer between
+            # the write and a re-read would otherwise be reported as the name this op just set.
+            # On a read-only call (`language`, no flags) `cfg` is the same read, so one path serves both.
+            who=language.from_home(home,cfg)
+            # A name the table does not know is read as the script its own letters are written in (`--to पाली`),
+            # so the check is off in two cases, not one: the name has no letter in any script the census knows
+            # (`--to ᚠᚢᚦ`), or its letters are split between known scripts with no one in the majority
+            # (`--to ab 中文`), which has letters here but no single script to census. Say which of the two
+            # happened rather than print `scripts: []` and let the owner believe a drifting reply would be held.
+            out=dict(language=who['name'],scripts=list(who['scripts']),source=who['source'],check=bool(who['scripts']))
+            if not who['scripts']:
+                per, _total = language.letters(who['name'])
+                if per:
+                    out['note']=('no script table for %s, and its own letters are split between %s with no one in '
+                                 'the majority: the prompt asks for it, but a reply that drifts into another script '
+                                 'is not detected; write the name in one script to have it checked'
+                                 % (who['name'],', '.join(sorted(per,key=lambda s:(-per[s],s)))))
+                else:
+                    out['note']=('no script table for %s, and its own letters are in no script this census knows: '
+                                 'the prompt asks for it, but a reply that drifts into another script is not detected'
+                                 % who['name'])
+            elif language.census_of(who['name'])=='name':
+                out['note']=('no script table for %s: the check censuses %s, the script its name is written in, so '
+                             'a reply that leaves that script is held and one that stays is not'
+                             % (who['name'],', '.join(who['scripts'])))
+            elif who['source']=='default':
+                # One Latin script is English, Spanish, French and German alike, so goals written in it cannot
+                # name a language: say that the answer is the default and how to name one.
+                out['note']=('the default, not derived from your goals: one Latin script is English, Spanish, '
+                             'French and German alike, so `--to LANGUAGE` names the language you work in')
+            emit(out,a.json)
+            return 0
         store=Store(home)
         if a.op=='sim':
             # The SIM log (issue #341): predictions before a harness change and observations after CI and the
@@ -817,11 +980,12 @@ def main(argv=None,stdin=None):
             from types import SimpleNamespace
             from . import sim
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             if a.on and a.off:
                 raise ValueError('use --on or --off, not both')
             if a.on or a.off:
                 cfg['sim']=bool(a.on)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             gid=store.resolve(a.goal_id) if a.goal_id else None
             rt=SimpleNamespace(store=store,home=home,config=cfg)
             statuses=(a.status,) if a.status and not (a.record or a.observe) else None
@@ -887,8 +1051,9 @@ def main(argv=None,stdin=None):
                 except OSError as e:
                     raise ValueError('cannot read config.json (%s): check the file and its permissions' % e)
                 if a.on or a.off:
+                    base=json.loads(json.dumps(cfg))
                     cfg['reflect']=bool(a.on)
-                    atomic_json(home/'config.json',cfg)
+                    cfg=config_write(home,base,cfg)
             finally:
                 store.close()
             emit(dict(name=a.name,reflect=bool(cfg.get('reflect',False))),a.json)
@@ -897,6 +1062,7 @@ def main(argv=None,stdin=None):
             from .brain import DEFAULTS as FB
             from .model import Model, price
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             fb={} if a.off else dict(cfg.get('fallback') or {})
             if not a.off:
                 for flag in ('model','endpoint','api','context','effort','api_key_env','budget_usd','down_seconds'):
@@ -910,7 +1076,7 @@ def main(argv=None,stdin=None):
                 cfg['fallback']=fb
             else:
                 cfg.pop('fallback',None)
-            atomic_json(home/'config.json',cfg)
+            cfg=config_write(home,base,cfg)
             state=json.loads((home/'fallback.json').read_text()) if (home/'fallback.json').exists() else {}
             import datetime
             emit(dict(fallback={**FB,**fb} if fb else None,
@@ -940,6 +1106,7 @@ def main(argv=None,stdin=None):
         if a.op=='mcp':
             import re as _re
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             servers=dict(cfg.get('mcp') or {})
             if a.action!='list':
                 if not a.server or not _re.fullmatch(r'[A-Za-z0-9_-]{1,40}',a.server):
@@ -961,7 +1128,7 @@ def main(argv=None,stdin=None):
                     servers[a.server]['enabled']=a.action=='on'
                 if servers:cfg['mcp']=servers
                 else:cfg.pop('mcp',None)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             # an env value can be a secret: show only its keys
             emit(dict(mcp={n:dict(command=v['command'],args=v.get('args',[]),env=sorted(v.get('env') or {}),
                                   enabled=v.get('enabled',True)) for n,v in servers.items()},
@@ -972,6 +1139,7 @@ def main(argv=None,stdin=None):
             from .catalog import OPENCODE
             from .model import price, remember_prices
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             adv=dict(cfg.get('advisor') or {})
             if a.off:
                 adv={}
@@ -997,7 +1165,7 @@ def main(argv=None,stdin=None):
             if adv!=(cfg.get('advisor') or {}):
                 if adv:cfg['advisor']=adv
                 else:cfg.pop('advisor',None)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             state=json.loads((home/'advisor.json').read_text()) if (home/'advisor.json').exists() else {}
             import datetime
             emit(dict(advisor={**DEFAULTS,**adv} if adv else None,
@@ -1009,6 +1177,7 @@ def main(argv=None,stdin=None):
             from .advisor import Eyes
             from . import catalog
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             eyes=cfg.get('eyes')
             if a.off:eyes=False
             elif a.auto or a.provider or a.model or a.budget_usd is not None:
@@ -1032,7 +1201,7 @@ def main(argv=None,stdin=None):
                                      '--kind KIND --endpoint RELAY-URL --relay)' % (eyes['provider'],eyes['provider']))
             if eyes is not None and eyes!=cfg.get('eyes'):
                 cfg['eyes']=eyes
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             shown=Eyes(types.SimpleNamespace(config=cfg,home=home))
             emit(dict(eyes=shown.cfg,today=shown._state().get(__import__('datetime').date.today().isoformat(),
                                                               dict(usd=0.0,calls=0))),a.json)
@@ -1040,6 +1209,7 @@ def main(argv=None,stdin=None):
         if a.op=='heartbeat':
             from .freetime import settings
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             ft=dict(cfg.get('free_time') or {}) if not isinstance(cfg.get('free_time'),bool) else dict(enabled=cfg['free_time'])
             if a.state=='recap':
                 from .freetime import recap
@@ -1078,7 +1248,8 @@ def main(argv=None,stdin=None):
                     if v<0:raise ValueError('--'+flag.replace('_','-')+' must be 0 or more')
                     ft[key]=v*scale
             if ft!=(cfg.get('free_time') or {}):
-                cfg['free_time']=ft;atomic_json(home/'config.json',cfg)
+                cfg['free_time']=ft
+                cfg=config_write(home,base,cfg)
             state=json.loads((home/'free_time.json').read_text()) if (home/'free_time.json').exists() else {}
             import datetime
             today=state.get('days',{}).get(datetime.date.today().isoformat(),{})
@@ -1153,7 +1324,11 @@ def main(argv=None,stdin=None):
                     store.update(gid,state='working',error='')
                     text=planning.rejection_text(a.note)
                     verdict='revise'
-                store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,text,'nudge'))
+                # The owner decided the plan. Filed `HUMAN`, not `''`: the empty default now means "written
+                # before `source` existed", the only rows the text-shape rule in `HUMAN_ROWS` still covers
+                # (#390 review, Ember P2).
+                store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                 (gid,text,'nudge',HUMAN))
                 store.event('plan_' + ('approved' if a.action=='approve' else 'rejected'),
                             dict(note=(a.note or '').strip()),gid)
             emit(dict(goal=gid,plan=verdict,state=store.goal(gid)['state']),a.json)
@@ -1208,7 +1383,8 @@ def main(argv=None,stdin=None):
                 note=('[advisor review, asked for by your human] %s read your goal and says:\n%s\n'
                       'Weigh this before your next step; say what you change, or why not.' % (out.get('model'),out['advice']))
                 with rt.store.transaction():
-                    rt.store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',(gid,note,'nudge'))
+                    rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                        (gid,note,'nudge','harness'))
                     rt.store.request(gid,'interrupt')
                     rt.store.event('advisor_review',dict(model=out.get('model'),usd=out.get('usd'),
                                                          focus=(a.text or '')[:300],advice=(out.get('advice') or '')[:4000]),gid)
@@ -1220,12 +1396,14 @@ def main(argv=None,stdin=None):
             store.close()
             from . import github
             cfg=json.loads((home/'config.json').read_text())
+            base=json.loads(json.dumps(cfg))
             if a.action=='link':
                 if not a.token_file:raise ValueError('link needs --token-file PATH (a file in the agent\'s account)')
                 cfg['github']=github.link(cfg,a.token_file,a.repo)
-                atomic_json(home/'config.json',cfg)
+                cfg=config_write(home,base,cfg)
             elif a.action=='unlink':
-                cfg.pop('github',None);atomic_json(home/'config.json',cfg)
+                cfg.pop('github',None)
+                cfg=config_write(home,base,cfg)
             gh=cfg.get('github')
             emit(dict(linked=bool(gh),**({k:gh[k] for k in ('login','email','repos','token_file')} if gh else {}),
                       note='the agent\'s terminals use this account from their next command' if a.action=='link' else ''),a.json)
@@ -1352,8 +1530,10 @@ def main(argv=None,stdin=None):
                         # saying `completed` disagreed with it - the same stale-field class resume_goal fixed
                         # (#383 review P2)
                         store.event('episode_resumed',dict(state='working'),a.goal_id)
-                    store.db.execute('INSERT INTO inbox(goal,text,kind) VALUES(?,?,?)',
-                                     (a.goal_id,text,'steer' if a.steer else 'nudge'))
+                    # The owner's own text, filed `HUMAN` so the pre-column shape rule never touches it: a
+                    # pasted log line or a `[WIP]` message is still theirs to withdraw (#390 review, Ember P2).
+                    store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                     (a.goal_id,text,'steer' if a.steer else 'nudge',HUMAN))
                     store.event('user_message',dict(text=text,kind='steer' if a.steer else 'nudge'),a.goal_id)
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.
