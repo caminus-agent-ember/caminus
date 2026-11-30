@@ -346,13 +346,9 @@ def review(rt, gid, result):
         except Exception as e:
             log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='judge', error_type=type(e).__name__,
                                                         error=str(e)[:300]))
-        try:
-            # a graded finish is a turn of the child's brain too: it counts against the child's dollar cap (#382 review)
-            from . import delegate
-            delegate.note_aux(rt, gid, since=before)
-        except Exception as e:
-            log_failure(getattr(rt, 'home', None), dict(goal=gid, who='delegate spend', place='judge',
-                                                        error_type=type(e).__name__, error=str(e)[:300]))
+        # a graded finish is a turn of the child's brain too: it counts against the child's dollar cap (#382 review)
+        from . import delegate
+        delegate.note_aux(rt, gid, since=before)          # (records its own failure: see its docstring)
         cfg = getattr(rt.model, 'config', None) or {}
         from . import effort
         # the id sent (a short call runs with thinking off: the -nothink variant), not the base name
@@ -425,12 +421,8 @@ def review(rt, gid, result):
                     except Exception as e3:     # (not `e`: that name is the advisor's error, read above)
                         log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='fresh eyes',
                                                                     error_type=type(e3).__name__, error=str(e3)[:300]))
-                    try:
-                        from . import delegate
-                        delegate.note_aux(rt, gid, since=before)   # (a child's second opinion counts against its cap too)
-                    except Exception as e3:
-                        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='delegate spend', place='fresh eyes',
-                                                                    error_type=type(e3).__name__, error=str(e3)[:300]))
+                    from . import delegate
+                    delegate.note_aux(rt, gid, since=before)   # (a child's second opinion counts against its cap too)
                     if text.strip():
                         got = dict(advice=text, model='own model, fresh context')
                 except Exception as e2:

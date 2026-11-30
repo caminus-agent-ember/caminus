@@ -210,6 +210,11 @@ class Store:
             allowance_usd REAL NOT NULL DEFAULT 0, outcome TEXT NOT NULL DEFAULT '',
             report TEXT, started REAL NOT NULL, ended REAL);
           CREATE INDEX IF NOT EXISTS delegates_parent ON delegates(parent,started);
+          -- delegate.sweep() and open_child() read the open rows every pass (`WHERE outcome=''`), and without this
+          -- index the daemon scanned the whole table ~5 times a second for the life of every process, whether or
+          -- not it had ever delegated (#382 review, rev-muse P2). An index is created by IF NOT EXISTS on every
+          -- open, so an existing database gets it too.
+          CREATE INDEX IF NOT EXISTS delegates_open ON delegates(outcome);
         ''')
         self._migrate()
         self.stamped = {}    # goal id -> when this process last wrote the time into its conversation (stamp)

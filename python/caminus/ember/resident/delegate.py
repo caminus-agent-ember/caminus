@@ -57,7 +57,15 @@ children, a worktree per writing child and a card per child are the full version
 """
 import json
 import math
+import sqlite3
 import time
+
+# What one best-effort write may raise where sweep runs bare in Runtime.run (whose loop has no handler): the
+# store's sqlite error, a filesystem error, and a malformed row or spend.json. Anything else surfaces: the
+# point of the ratchet is that an unexpected bug is visible, not swallowed (#382 review, ENTROPY.md).
+LOOP_FAILURES = (sqlite3.Error, OSError, ValueError, KeyError, IndexError, TypeError)
+# note_aux's own cost is a pricing read and a ledger write: the two errors those raise, and nothing else.
+NOTE_FAILURES = (sqlite3.Error, OSError, ValueError, TypeError)
 
 _UNSET = object()            # (note_aux's "no snapshot given", distinct from a snapshot of None)
 ROLES = ('worker', 'reviewer')
@@ -482,7 +490,7 @@ def run_child(rt, parent, job):
             return True
         try:
             return rt.store.pending_request(parent, 'pause') is not None
-        except Exception:
+        except sqlite3.Error:
             return False                   # a store that cannot answer this is not a goal that went away
 
     try:
@@ -577,11 +585,11 @@ def run_child(rt, parent, job):
             try:
                 close()
                 break
-            except Exception as e:
+            except sqlite3.Error as e:
                 if attempt == 2:
                     try:
                         rt.store.event('delegate_close_failed', dict(child=child, error=str(e)[:300]), parent)
-                    except Exception:
+                    except sqlite3.Error:
                         pass              # (and the trace itself must not mask the error that ended the run)
         # A child that did not complete is not resumable (its brain and caps lived in this process), so its sandbox
         # is garbage: sandbox.sweep keeps a paused goal's box because a paused goal can resume, which a delegate
@@ -592,11 +600,11 @@ def run_child(rt, parent, job):
             if row.get('outcome') and row['outcome'] != 'completed':
                 from . import sandbox
                 sandbox.end(rt.home, child, rt.store)
-        except Exception as e:
+        except LOOP_FAILURES as e:
             try:
                 rt.store.event('box_not_removed', dict(child=child, error='%s: %s' % (type(e).__name__, e)[:300]),
                                parent)
-            except Exception:
+            except sqlite3.Error:
                 pass
 
 
@@ -666,11 +674,22 @@ def note_aux(rt, gid, model=None, since=_UNSET):
     says so), and its calls stay in spend.json's turn totals as they were.
 
     `since` is the usage object from before the call: the same object after it means the call raised before it
-    reported anything, and the previous turn's usage must not be charged a second time."""
-    if since is not _UNSET and getattr(rt.model, 'last_usage', None) is since:
-        return
-    usd, allowance = rt._call_cost(model)
-    note_spend(rt, gid, usd, allowance)
+    reported anything, and the previous turn's usage must not be charged a second time.
+
+    A ledger write that fails is recorded (`who='ledger'`, `place='delegate'` in failures.jsonl), not dropped:
+    an uncharged turn is a spend figure a person should see, and each of the three call sites used to wrap this
+    call and `pass` on the error, so the child's cap silently under-counted with nothing written anywhere
+    (#382 review). It never raises for that: the summary or the verdict this call was pricing must not be lost
+    to its own bookkeeping."""
+    try:
+        if since is not _UNSET and getattr(rt.model, 'last_usage', None) is since:
+            return
+        usd, allowance = rt._call_cost(model)
+        note_spend(rt, gid, usd, allowance)
+    except NOTE_FAILURES as e:
+        from .store import log_failure
+        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='ledger', place='delegate',
+                                                    error_type=type(e).__name__, error=str(e)[:300]))
 
 
 def _sweep_box(rt, child):
@@ -681,10 +700,10 @@ def _sweep_box(rt, child):
     try:
         from . import sandbox
         sandbox.end(rt.home, child, rt.store)
-    except Exception as e:
+    except LOOP_FAILURES as e:
         try:
             rt.store.event('box_not_removed', dict(child=child, error='%s: %s' % (type(e).__name__, e)[:300]))
-        except Exception:
+        except sqlite3.Error:
             pass
 
 
@@ -702,7 +721,7 @@ def _priced_but_unledgered(rt, child):
         state = json.loads((rt.home / 'spend.json').read_text())
         total = (state.get('goals') or {}).get(child)
         plan = (state.get('goal_allowance') or {}).get(child)
-    except Exception:
+    except (OSError, ValueError):
         return 0.0, 0.0      # sweep runs bare in the runtime loop: a bad or absent file is not an error here
     return (float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else 0.0,
             float(plan) if isinstance(plan, (int, float)) and not isinstance(plan, bool) else 0.0)
@@ -713,7 +732,7 @@ def _sweep_failed(rt, child, exc):
     try:
         rt.store.event('sweep_failed', dict(child=child,
                                             error='%s: %s' % (type(exc).__name__, str(exc)[:300])))
-    except Exception:
+    except sqlite3.Error:
         pass                          # (a closed store or a busy one must not end the loop either)
 
 
@@ -755,7 +774,7 @@ def _sweep_close(rt, r, outcome, state, summary):
     report, spent, used = _close_facts(rt, r, outcome, state, summary)
     try:
         rt.store.delegate_done(r['child'], outcome, report, spend_usd=spent, allowance_usd=used)
-    except Exception as e:
+    except sqlite3.Error as e:
         # The row write itself, not only its event (#382 review P2): a sqlite error here used to leave `run()`,
         # whose loop has no handler, and end the daemon - and because the row was still `outcome=''`, the next
         # start swept the same row into the same error, a crash loop. False tells the caller not to remove the
@@ -774,7 +793,7 @@ def _sweep_close(rt, r, outcome, state, summary):
             rt.store.event('delegate_done', dict(
                 child=r['child'], role=r['role'], model=r['model'], provider=r['provider'], outcome=outcome,
                 state=state, spend_usd=spent, allowance_usd=used, cap_usd=r['cap_usd'] or 0.0), parent)
-        except Exception:
+        except sqlite3.Error:
             pass                      # (a sweep close must not end the runtime loop: see the docstring)
     return True                       # (the row write landed: the caller may drop the box)
 
@@ -795,8 +814,11 @@ def orphan(rt, gid):
             rt.store.update(gid, state='paused', error='its runtime ended mid-delegation')
     r = rt.store.delegate(gid)
     if r and not r.get('outcome'):
-        _sweep_close(rt, r, 'orphaned', 'paused', 'its runtime ended mid-delegation')
-        _sweep_box(rt, gid)
+        # The box goes only when the row write landed, as in _sweep_row: a failed close leaves the row open and is
+        # retried next pass, and a box removed here would then be reported closed with its files already gone
+        # (#382 review, rev-muse P3).
+        if _sweep_close(rt, r, 'orphaned', 'paused', 'its runtime ended mid-delegation'):
+            _sweep_box(rt, gid)
         return True
     return runnable
 
@@ -821,7 +843,7 @@ def sweep(rt):
                                  "FROM delegates WHERE outcome=''").fetchall():
         try:
             _sweep_row(rt, r)
-        except Exception as e:
+        except LOOP_FAILURES as e:
             _sweep_failed(rt, r['child'], e)
 
 

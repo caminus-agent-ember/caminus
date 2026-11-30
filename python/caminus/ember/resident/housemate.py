@@ -106,7 +106,7 @@ def wait(rt, gid, until, target='', timeout=300):
         # the goal's row going away.
         try:
             row = rt.store.db.execute('SELECT deadline FROM goals WHERE id=?', (gid,)).fetchone()
-        except Exception as e:
+        except sqlite3.Error as e:
             # a store that will not answer this pass is not a goal that went away: say which happened, so the goal
             # pauses on the store's real fault instead of being told its own row is gone (#382 review, rev-glm P2)
             return dict(happened='the store could not be read while this waited',
@@ -230,7 +230,7 @@ def machine(rt, gid=''):
     from . import delegate
     try:
         child = bool(gid) and delegate.is_child(rt.store, gid)
-    except Exception:                                     # the store is a refusal, not an error: say so as a snapshot
+    except sqlite3.Error:                                     # the store is a refusal, not an error: say so as a snapshot
         child = False
     home = Path(rt.home)
     disk = {}
