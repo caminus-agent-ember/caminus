@@ -169,8 +169,12 @@ def resolve_goal(home, prefix, own):
             return exact['id']
         # a literal prefix, not a LIKE pattern: `_` and `%` are wildcards there, so `--goal a_zz` matched
         # `abzz1111…` and - with one hit - resolved to a goal it does not name (#498 review, rev-muse P2)
+        # every match is read, not the first three: `LIMIT 3` made the refusal below say "matches a, b, c"
+        # for a prefix seven goals answered, and the caller deciding how much more of the id to type needs
+        # the count (#498 review, rev-muse P2 follow-up). A goals table is one session's queue, so the
+        # match set is small; the message names six and says how many more.
         found = [r['id'] for r in store.db.execute(
-            'SELECT id FROM goals WHERE substr(id, 1, length(?)) = ? LIMIT 3', (prefix, prefix))]
+            'SELECT id FROM goals WHERE substr(id, 1, length(?)) = ? ORDER BY id', (prefix, prefix))]
     finally:
         store.close()
     if own.startswith(prefix) and own not in found:
@@ -179,8 +183,10 @@ def resolve_goal(home, prefix, own):
         return found[0]
     if not found:
         raise SystemExit(f'unknown goal {prefix}: --goal must name the goal the record lives in, so nothing was run')
-    raise SystemExit(f'ambiguous goal {prefix} matches {", ".join(sorted(found))}: pass more of the id, or drop '
-                     f'--goal to record the observation where the prediction lives')
+    shown = sorted(found)[:6]
+    more = f' and {len(found) - 6} more' if len(found) > 6 else ''
+    raise SystemExit(f'ambiguous goal {prefix} matches {len(found)} goals ({", ".join(shown)}{more}): pass more of '
+                     f'the id, or drop --goal to record the observation where the prediction lives')
 
 
 def write_observation(home, rid, observed, eval_context='', prediction_error='', goal=None):

@@ -766,6 +766,26 @@ check(_resolve_lit('%zz').startswith('unknown goal %zz'),
       f'propose: a --goal whose `%` is a LIKE wildcard is refused ({_resolve_lit("%zz")!r})')
 check(_resolve_lit('abzz') == 'ok abzz111122223333',
       f'propose: the same id reached by its literal prefix still resolves ({_resolve_lit("abzz")!r})')
+# `LIMIT 3` made the ambiguity refusal list at most three ids and never say how many matched, so a prefix
+# seven goals answered read as a three-way choice (#498 review, rev-muse P2 follow-up). Every match is read
+# now, and the message carries the count, six ids and "and N more", so the caller can size the next prefix.
+_c7 = 'cc11dd22'
+_c7_ids = [_c7 + '%02d00' % _i for _i in range(7)]
+_, _st, _ = proposal._open(ph)
+try:
+    for _gid in _c7_ids:
+        _st.db.execute('INSERT INTO goals(id,prompt,state,messages,created,updated) VALUES(?,?,?,?,?,?)',
+                       (_gid, 'one of seven on a prefix', 'queued', '[]', time.time(), time.time()))
+    _st.db.commit()
+finally:
+    _st.close()
+_m7 = _resolve_lit(_c7)
+check(_m7.startswith('ambiguous goal') and 'matches 7 goals' in _m7,
+      f'propose: an ambiguous --goal says how many goals matched, not just the first three ({_m7!r})')
+check(sum(1 for _gid in _c7_ids if _gid in _m7) == 6 and 'and 1 more' in _m7,
+      f'propose: an ambiguous --goal names six ids and how many it left out ({_m7!r})')
+check(_resolve_lit(_c7[:4] + 'x').startswith('unknown goal'),
+      f'propose: a prefix one character off answers nothing and is refused as unknown ({_resolve_lit(_c7[:4] + "x")!r})')
 own_goal = S / 'propose-own-goal'
 p = lab('propose', '--sim-home', str(ph), '--record', r_goal['id'], '--brain', 'scripted:solve',
         '--config', '{"sim": false}', '--only', 'read', '--goal', 'g-prop', '--out', str(own_goal), '--dry-run')
