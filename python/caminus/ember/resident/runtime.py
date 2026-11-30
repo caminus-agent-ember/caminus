@@ -2948,7 +2948,7 @@ class Runtime:
             # a child whose delegates row is gone has no permission, worktree or cap to check: paused before a model
             # turn is paid for, not served as a top-level goal (#384 review P1)
             return True
-        if gid in self.delegate_caps and delegate.capped(self, gid):
+        if delegate.capped(self, gid):
             return True                       # its spend (money + plan allowance) reached its cap: the parent hears it
         now = time.time()
         last = self.progress.get(gid)
@@ -3062,7 +3062,10 @@ class Runtime:
             self.brains.account(gid)
             usd, allowance = self._meter(gid)
             delegate.note_spend(self, gid, usd, allowance)   # the child's own ledger counts toward its cap
-            if gid in self.delegate_caps and delegate.capped(self, gid):
+            # No `delegate_caps` guard: that set is this process's memory, and a child restored after a restart
+            # is not in it. Both calls read the delegates row, and answer for a top-level goal with no row at all
+            # (#384 review P2: a restored child accrued no spend, so its cap could never stop it).
+            if delegate.capped(self, gid):
                 # The turn that crossed the cap is the last one: it is paid for, its ledger is written, and the
                 # child pauses now instead of at the top of the next tick. Its reply is dropped unexecuted - the
                 # tool calls in it were queued as actions for the next tick, and `_tick`'s pre-check would only

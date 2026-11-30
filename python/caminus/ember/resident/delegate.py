@@ -693,8 +693,25 @@ def _worktree(rt, child, repo):
     return top, base, str(wt), branch
 
 
+def _repo_or_empty(row):
+    """The row's repo when it is an absolute existing directory, else ''.
+
+    Every `git -C <repo>` this module runs is meant for the repository a writing child branched from. A row whose
+    repo is missing or relative (`''`, `.`) would run git in whatever directory the daemon happens to sit in, where
+    `git ... branch -D delegate/<child>` could delete a branch of an unrelated repository and `worktree remove`
+    could remove a checkout there. `prepare` resolves the repo absolute before the row is written, so a relative
+    value is a hand-edited or restored row: the report says the repo is gone instead of guessing (#384 review P1).
+    """
+    repo = str(row.get('repo') or '')
+    return repo if os.path.isabs(repo) and os.path.isdir(repo) else ''
+
+
 def _remove_worktree(repo, worktree, branch):
-    """Best effort: a writing child that failed validation must not leave a checkout or branch behind."""
+    """Best effort: a writing child that failed validation must not leave a checkout or branch behind.
+
+    Nothing runs without an absolute existing repo: see `_repo_or_empty` (#384 review P1)."""
+    if not (os.path.isabs(str(repo)) and os.path.isdir(str(repo))):
+        return
     subprocess.run(['git', '-C', str(repo), 'worktree', 'remove', '--force', str(worktree)],
                    capture_output=True, timeout=60)
     subprocess.run(['git', '-C', str(repo), 'branch', '-D', branch], capture_output=True, timeout=60)
@@ -726,22 +743,31 @@ def _commit(row):
 
 def _survey(row):
     """What a writing child changed: its worktree's status, its diffstat against the base commit, and the two
-    commands the parent runs to keep or drop it. Best effort: a worktree already removed says so."""
-    wt, repo, branch = row.get('worktree') or '', row.get('repo') or '.', row.get('branch') or ''
+    commands the parent runs to keep or drop it. Best effort: a worktree already removed says so, and a row whose
+    repository is no longer on this machine says that instead of naming commands to run somewhere else (#384)."""
+    wt, repo, branch = row.get('worktree') or '', _repo_or_empty(row), row.get('branch') or ''
     out = dict(worktree=wt, branch=branch, base=row.get('base') or '')
     if failed := _commit(row):
         # The branch may be the base commit while the files sit uncommitted: say so next to the merge command, so
         # the parent does not read the merge as the child's work (#384 review).
         out['commit_failed'] = failed
     base = row.get('base') or 'HEAD'
-    try:
-        # the commit's files and whatever is still uncommitted; a rename is its new name
-        changed = {ln.strip() for ln in _git(['-C', wt, 'diff', '--name-only', base]).splitlines() if ln.strip()}
-        changed |= {ln[3:].split(' -> ')[-1] for ln in _git(['-C', wt, 'status', '--porcelain']).splitlines() if ln.strip()}
-        out['files'] = sorted(changed)[:50]
-        out['diffstat'] = _git(['-C', wt, 'diff', '--stat', base])[:2000]
-    except ValueError as e:
-        out['files'], out['diffstat'] = [], str(e)[:200]
+    if os.path.isdir(wt):
+        try:
+            # the commit's files and whatever is still uncommitted; a rename is its new name
+            changed = {ln.strip() for ln in _git(['-C', wt, 'diff', '--name-only', base]).splitlines() if ln.strip()}
+            changed |= {ln[3:].split(' -> ')[-1]
+                        for ln in _git(['-C', wt, 'status', '--porcelain']).splitlines() if ln.strip()}
+            out['files'] = sorted(changed)[:50]
+            out['diffstat'] = _git(['-C', wt, 'diff', '--stat', base])[:2000]
+        except ValueError as e:
+            out['files'], out['diffstat'] = [], str(e)[:200]
+    if not repo:
+        # No repository on this machine to run a merge or a removal in. Naming `git -C . ...` would point the parent
+        # at its own checkout and could delete a branch there (#384 review P1).
+        out['repo_gone'] = ('the repository this child branched from is no longer here, so there is no merge or '
+                            'removal command to run: the report names the branch and the files it changed')
+        return out
     out['merge'] = 'git -C %s merge %s' % (repo, branch)
     try:
         # `merge` runs in the parent's own tree, so a parent with uncommitted work can stop the merge half-applied
@@ -1109,12 +1135,27 @@ def settle(rt):
     return moved
 
 
+def _stopped(rt, row):
+    """True when an open row's child goal already finished, or is gone: `collect` must settle once more for it."""
+    try:
+        return rt.store.goal(row['child'])['state'] in ('completed', 'cancelled', 'paused', 'error')
+    except ValueError:
+        return True                # its goal is gone; `settle` closes the row from what it records
+
+
 def collect(rt, parent, args=None):
     """This goal's children: the reports of the finished ones (the same dict the report event carries) and the
     ids of the ones still running. `settle` first, so a child that finished a moment ago is not reported running."""
     settle(rt)
+    rows = rt.store.delegates(parent=parent)
+    # A child is an ordinary queued goal, so its own turn can end between `settle`'s transaction and this read.
+    # Reporting it running then sends the parent away believing work is still going on, and nothing wakes it again:
+    # settle once more and re-read, which is the same answer settle would have given a moment later (#384 review P2).
+    if any(not r.get('outcome') and _stopped(rt, r) for r in rows):
+        settle(rt)
+        rows = rt.store.delegates(parent=parent)
     done, running = [], []
-    for r in rt.store.delegates(parent=parent):
+    for r in rows:
         if r.get('outcome'):
             try:
                 rep = json.loads(r.get('report') or '{}')
@@ -1218,8 +1259,8 @@ def capped(rt, gid):
     can have. `_tick` checks again at the top of every tick, so the overshoot is seen before the next turn and
     named in the child's report instead of repeating (#384 review, P2)."""
     row = rt.store.delegate(gid)
-    if not row:
-        return False
+    if not row or row.get('outcome'):
+        return False                      # not a child, or a child already closed: nothing left to pause
     cap = row.get('cap_usd')
     if cap is None:
         return False                      # only a missing cap is no cap: a stored 0 is a $0 cap, and it pauses
@@ -1234,9 +1275,12 @@ def capped(rt, gid):
 
 
 def note_spend(rt, gid, usd, allowance):
-    """A child's turn: the per-subagent ledger (delegates.spend_usd / allowance_usd), the metric the cap reads."""
-    if gid not in (getattr(rt, 'delegate_caps', None) or ()):
-        return
+    """A child's turn: the per-subagent ledger (delegates.spend_usd / allowance_usd), the metric the cap reads.
+
+    Written for every goal, not only the children this process registered in `delegate_caps`: that set is memory,
+    and a child restored from the store after a restart (or run by `caminus ember once`) is not in it. The UPDATE
+    matches only a delegates row, so a top-level goal's turn costs nothing here - and a child whose earlier turns
+    were metered by another process still accrues spend toward the cap its row carries (#384 review P2)."""
     rt.store.delegate_spend(gid, usd or 0.0, allowance or 0.0)
 
 

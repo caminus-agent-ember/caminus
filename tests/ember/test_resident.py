@@ -3872,11 +3872,74 @@ for line in sys.stdin:
                                 capture_output=True,text=True).stdout
             self.assertNotEqual(left.strip(),'','a branch in the daemon cwd repo is not deleted from it')
             self.assertTrue(os.path.isdir(wt),'its checkout is left where the report says it is')
-            self.assertIn('merge',report,'the report still names the commands that keep or drop the checkout')
-            self.assertIn('discard',report)
+            self.assertNotIn('merge',report,'no merge command names a repository the row does not have')
+            self.assertNotIn('discard',report,'no removal command names one either')
+            self.assertIn('repo_gone',report,'the report says the repository is not here')
+            self.assertEqual(report['branch'],branch,'and still names the branch that holds the work')
             self.assertNotIn('worktree_removed',report)
         finally:
             os.chdir(here);rt.mail.close();rt.store.close()
+
+    def test_collect_settles_a_child_that_finished_between_the_first_settle_and_the_read(self):
+        # #384 review P2: collect settled, then read the rows. A child is an ordinary queued goal, so its own turn
+        # could end in between; the parent was then told it was still running, parked itself on nothing, and no
+        # later settle woke it because the row was already closed. collect now settles once more and re-reads.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            real_settle=delegate.settle
+            def settle_then_finish(rt_):
+                # the child's own turn lands exactly between settle's write transaction and collect's read
+                if rt_.store.delegate(child)['outcome']=='':
+                    with rt_.store.transaction():
+                        rt_.store.update(child,state='completed',summary='it finished on its own turn')
+                return real_settle(rt_)
+            delegate.settle=settle_then_finish
+            try:
+                out=delegate.collect(rt,parent)
+            finally:
+                delegate.settle=real_settle
+            self.assertEqual(out['running'],[],'a child whose goal already ended is not reported running')
+            self.assertEqual([c['outcome'] for c in out['children']],['completed'])
+            self.assertEqual(out['children'][0]['summary'],'it finished on its own turn')
+            self.assertNotEqual(rt.store.delegate(child)['outcome'],'','the row is closed, not left for a later pass')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_restored_childs_turns_still_count_toward_its_cap(self):
+        # #384 review P2: note_spend and the runtime's cap checks were gated on `gid in rt.delegate_caps`, this
+        # process's memory of the children it started. A child restored from the store after a restart is not in
+        # that set, so its turns were never written to delegates.spend_usd and `capped` could never stop it. Both
+        # read the row now: a child this process never started still accrues spend and still pauses at its cap.
+        from caminus.ember.resident import delegate
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.25)   # a $0.25 cap, restored with the row
+            self.assertNotIn(child,rt.delegate_caps,'the fixture is a child this process did not start')
+            delegate.note_spend(rt,child,0.30,0.0)
+            self.assertAlmostEqual(rt.store.delegate(child)['spend_usd'],0.30,places=6,
+                                   msg='a restored child\'s turn is written to its ledger')
+            self.assertTrue(delegate.capped(rt,child),'and it pauses at its cap')
+            g=rt.store.goal(child)
+            self.assertEqual(g['state'],'paused')
+            self.assertIn('delegate spend cap reached',g['error'])
+            # a top-level goal has no delegates row: its turn costs nothing in this ledger, and it is never capped
+            top=rt.store.enqueue('top')
+            delegate.note_spend(rt,top,1.0,0.0)
+            self.assertIsNone(rt.store.delegate(top))
+            self.assertFalse(delegate.capped(rt,top))
+            self.assertEqual(rt.store.goal(top)['state'],'queued')
+            # a closed child is never paused by its ledger again: its outcome is written
+            other=rt.store._enqueue('c2',kind='delegate')
+            rt.store.delegate_add(other,parent,'','','worker',0.01)
+            rt.store.delegate_done(other,'completed',dict(outcome='completed'))
+            delegate.note_spend(rt,other,0.05,0.0)
+            self.assertFalse(delegate.capped(rt,other),'a child that already reported is not paused a second time')
+        finally:rt.mail.close();rt.store.close()
 
     def test_a_report_for_a_vanished_delegates_row_names_the_goal_it_was_written_for(self):
         # #384 review P2: run_child closes with `rt.store.delegate(child) or {}`, so a delegates row that is gone
