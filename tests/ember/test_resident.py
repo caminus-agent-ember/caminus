@@ -3563,7 +3563,7 @@ for line in sys.stdin:
             with self.assertRaises(ValueError) as caught:
                 delegate.start(rt,parent,dict(task='t',done_check='d'),
                                prepared=delegate.prepare(rt,dict(task='t',done_check='d'),parent))
-            self.assertIn('nothing is left',str(caught.exception))
+            self.assertIn('Nothing is left to give another child',str(caught.exception))
         finally:rt.mail.close();rt.store.close()
 
     def test_a_sweep_close_writes_the_corrected_spend_into_the_columns(self):
