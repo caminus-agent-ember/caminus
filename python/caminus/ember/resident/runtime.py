@@ -2297,7 +2297,7 @@ class Runtime:
             elif name == 'wait':
                 result = housemate.wait(self, action['goal'], args['until'], args.get('target', ''), args.get('timeout', 300))
             elif name == 'machine':
-                result = housemate.machine(self)
+                result = housemate.machine(self, action['goal'])
             elif name == 'web_search':
                 result = web.search(self, args['query'], args.get('max_results', 8), args.get('timelimit'))
             elif name == 'web_fetch':

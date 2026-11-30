@@ -9,9 +9,11 @@ from inside another goal:
   has no terminal and no gate on this machine: a filter cannot make a shell read-only (four review rounds each
   found another spelling that made an allow-listed host command run the child's own file), so its commands run
   only in the sandbox, where its folder is a read-only mount at /work and /box changes nothing outside itself;
-- reads are not scoped: `read`, `search` and `machine` see the same filesystem the parent can, so a child reads
-  a sibling goal's directory just as its parent does. The child is read-only, not blind, and its report can name
-  anything the parent could already read itself (#382 review);
+- reads are not scoped: `read` and `search` see the same filesystem the parent can, so a child reads a sibling
+  goal's directory just as its parent does. The child is read-only, not blind, and its report can name anything
+  the parent could already read itself (#382 review). `machine` is the one exception it keeps: the child gets the
+  snapshot with each running session's `command` left out, because a parent's command can carry a token, a path or
+  an argument the child's brain was not chosen for;
 - depth 1: a child cannot delegate, so the tree is one level deep by construction;
 - caps: a step limit, a time limit and a dollar cap. The cap is config `delegate_usd` (0.50 by default) and a
   call's `cap_usd` may lower it, never raise it; reaching it pauses the child and the parent gets a partial

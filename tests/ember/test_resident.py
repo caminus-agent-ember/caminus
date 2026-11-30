@@ -1204,6 +1204,33 @@ class Resident(unittest.TestCase):
             self.assertGreater(snap['memory']['total_mib'] or 0,0)
         finally:store.close()
 
+    def test_a_delegate_childs_machine_snapshot_has_no_command_text(self):
+        # machine() gave every goal each running session's command[:120], delegate children included. A parent's
+        # command can carry a token, a private path or an argument the child's brain was not chosen to see, and the
+        # child's report goes to whoever reads it (#382 review, rev-muse P2). The session itself stays listed: the
+        # child is read-only, not blind.
+        from caminus.ember.resident import housemate
+        secret='git push https://u:ghs_SECRET@github.com/x'
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',.5)
+            job=self.home/'jobs'/uuid.uuid4().hex;job.mkdir()
+            (job/'request.json').write_text(json.dumps(dict(command=secret)))
+            started=time.time()
+            (job/'state.json').write_text(json.dumps(dict(phase='running',worker=os.getpid(),started=started)))
+            mine=[s for s in housemate.machine(rt,parent)['my_running_sessions'] if s['session']==job.name]
+            self.assertEqual([s['command'] for s in mine],[secret],'the parent reads its own session in full')
+            theirs=[s for s in housemate.machine(rt,child)['my_running_sessions'] if s['session']==job.name]
+            self.assertEqual(len(theirs),1,'the session is still listed for the child')
+            self.assertNotIn('command',theirs[0],'a delegate child gets no command text')
+            self.assertEqual(set(theirs[0]),{'session','started'})
+            self.assertEqual(theirs[0]['started'],started,'what it keeps is unchanged')
+            self.assertIn('command',housemate.machine(rt)['my_running_sessions'][0],
+                          'a call with no goal keeps the whole snapshot')
+        finally:rt.mail.close();rt.store.close()
+
     def test_leases_claim_cards_and_memory_and_end_with_the_goal(self):
         from caminus.ember.resident import leases
         rt=Runtime(self.home)

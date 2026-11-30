@@ -4,7 +4,9 @@
   changing, a port opening, a process or one of your terminal sessions ending - or until a message arrives for the
   goal, the goal is cancelled or new work is queued (those always end a wait early, so the human is never ignored).
 - machine(): a snapshot of the shared machine readable without root: the GPUs (use, VRAM), memory, disk, the model
-  servers on their ports, your running terminal sessions and the other agents. Read it before a heavy job.
+  servers on their ports, your running terminal sessions and the other agents. Read it before a heavy job. A
+  delegate child gets the same snapshot less each session's `command`: a parent's command can carry a token, a
+  private path or an argument the child's brain was not chosen to see (#382 review).
 """
 import json
 import os
@@ -222,7 +224,13 @@ def _servers(ports=range(8092, 8102)):
     return out
 
 
-def machine(rt):
+def machine(rt, gid=''):
+    """The machine snapshot for the goal `gid` (a delegate child's omits each session's command text)."""
+    from . import delegate
+    try:
+        child = bool(gid) and delegate.is_child(rt.store, gid)
+    except Exception:                                     # the store is a refusal, not an error: say so as a snapshot
+        child = False
     home = Path(rt.home)
     disk = {}
     for label, path in (('home', home), ('root', Path('/'))):
@@ -239,7 +247,9 @@ def machine(rt):
                 cmd = json.loads((job / 'request.json').read_text()).get('command', '')
             except (OSError, ValueError):
                 cmd = ''
-            sessions.append(dict(session=job.name, command=cmd[:120], started=st.get('started')))
+            sessions.append(dict(session=job.name, started=st.get('started'))
+                            if child else
+                            dict(session=job.name, command=cmd[:120], started=st.get('started')))
     try:
         peers = rt.mail.peers()
     except Exception:
