@@ -76,9 +76,16 @@ class OpenAI(Brain):
             return self.model
         try:
             with urllib.request.urlopen(self.url + '/models', timeout=10) as r:
-                ids = [m.get('id') for m in json.load(r).get('data', []) if m.get('id')]
+                listed = json.load(r)
         except (OSError, ValueError) as e:
             raise ValueError(f'{self.url} lists no model ({e})')
+        # the OpenAI `/models` answer is `{"data": [{"id": …}]}`, but a proxy in front of the server may answer a bare
+        # list (of objects or of ids): reading that with `.get` raised AttributeError, a traceback after the plan
+        # printed, where this module otherwise refuses with one line (#465 review P2)
+        if isinstance(listed, dict):
+            listed = listed.get('data')
+        ids = [m.get('id') if isinstance(m, dict) else m for m in listed] if isinstance(listed, list) else []
+        ids = [i for i in ids if isinstance(i, str) and i]
         if not ids:
             raise ValueError(f'{self.url} lists no model')
         self.model = ids[0]

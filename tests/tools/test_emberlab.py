@@ -364,6 +364,15 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scri
 check(p.returncode == 0 and '- host: agent' in p.stdout and 'a real run also needs' not in p.stdout,
       f'propose: the same config without --host moves the run to the agent host, so nothing is left to approve '
       f'({p.returncode}; {p.stdout[-400:]})')
+# a brain key that carries no brain selects none: `{"fallback": []}` beside `--brain scripted:solve` used to name a
+# "real model" the config never chose, and forced --unsafe-local for nothing (#465 review P2)
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"fallback": [], "relay": false}', '--only', 'read', '--host', 'local', '--out', str(pc),
+        '--dry-run')
+check(p.returncode == 0 and 'config selects' not in p.stdout and 'a real run also needs' not in p.stdout
+      and '- host: local' in p.stdout,
+      f'propose: a config key with an empty value selects no brain, so it forces no approval ({p.returncode}; '
+      f'{p.stdout[-400:]})')
 # the flag that unlocks the local host is one name only: `--unsafe-local`. The alias this branch once carried
 # (`--unsafe-free`) is gone, so `run --help` must not list it and `propose` must not accept it (#385 P1-1)
 for cmd in ('run', 'propose'):
@@ -990,12 +999,14 @@ import threading as threading_mod
 
 class _Models(http_server.BaseHTTPRequestHandler):
     ids = []
+    bare_list = False          # a proxy in front of the server may answer a JSON list, not {'data': […]}
 
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        raw = json.dumps({'data': [{'id': i} for i in self.ids]}).encode()
+        listed = [{'id': i} for i in self.ids]
+        raw = json.dumps(listed if self.bare_list else {'data': listed}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
@@ -1027,6 +1038,20 @@ try:
         err15 = ''
     except SystemExit as e:
         err15 = str(e)
+    # a proxy in front of the server may answer that same list bare: `.get` on a list raised AttributeError, a traceback
+    # after the plan printed, where every other refusal here is one line (#465 review P2)
+    _Models.ids = ['m-list']
+    _Models.bare_list = True
+    b4 = brains_mod.parse('openai:' + url)
+    try:
+        brains_mod.resolve_all([b4])
+        err16, listed = '', b4.label()
+    except SystemExit as e:
+        err16, listed = str(e), ''
+    except Exception as e:                  # noqa: BLE001 - the traceback this check exists to prevent
+        err16, listed = f'{type(e).__name__}: {e}', ''
+    _Models.bare_list = False
+    _Models.ids = []
 finally:
     srv.shutdown()
     srv.server_close()
@@ -1036,6 +1061,9 @@ check(before == f'?@{url}' and b1.label() == f'm-one@{url}' and b2.label() == f'
       f'({before!r}, {b1.label()!r}, {b2.label()!r})')
 check('lists no model' in err15 and b3.label() == f'?@{url}',
       f'propose: an endpoint that lists no model is refused, not recorded as ?@URL ({err15[:160]!r})')
+check(err16 == '' and listed == f'm-list@{url}',
+      f'propose: a /models answer that is a bare JSON list names its model instead of raising AttributeError '
+      f'({err16[:160]!r}, {listed!r})')
 # what a run measured is the content, not the commit: an arm checkout is usually dirty (that is what a harness A/B
 # runs), so editing the dirty tree between two runs into one --out left commit and dirty=True identical and the
 # second run skipped every id as done, closing the record on the previous numbers (#385 review P1). The fingerprint

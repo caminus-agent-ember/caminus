@@ -509,8 +509,9 @@ def _carried_paid(cfg):
             return False                     # the owner's own server on this machine, no relay: nothing bills
         return True
     # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may be
-    # anywhere): both gates, as the review asked - "real and paid unless shown otherwise"
-    return any(k in cfg for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
+    # anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an empty
+    # value (`{"fallback": []}`, `{"relay": false}`) names no model at all, so it is not one of these (#465 review P2)
+    return any(cfg.get(k) for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
 
 
 def carried_brains(*named):
@@ -531,7 +532,9 @@ def carried_brains(*named):
     for label, cfg in named:
         if not isinstance(cfg, dict) or not cfg:
             continue
-        keys = [k for k in _BRAIN_KEYS if k in cfg]
+        # the key selects a brain only when it carries one: `{"fallback": []}` beside `--brain scripted:solve` named
+        # a "real model" the config never chose, and forced `--unsafe-local` for nothing (#465 review P2)
+        keys = [k for k in _BRAIN_KEYS if cfg.get(k)]
         if keys:
             out.append(Carried(label, keys, True, _carried_paid(cfg)))
     return out
