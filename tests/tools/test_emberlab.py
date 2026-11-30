@@ -457,6 +457,36 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'open
         '--out', str(pe2), '--dry-run')
 check(p.returncode == 0 and 'billed through the owner' in p.stdout and not pe2.exists(),
       f'propose: a loopback openai brain whose config names eyes is billed ({p.returncode}; {p.stdout[-400:]})')
+# `_second` billed every config that named a second brain, whatever endpoint it named: an eyes block on a free
+# local provider asked for --approve-paid for a run that spends nothing, which erodes the gate's signal (#498
+# review, rev-muse P2). The second brain is classified by `_remote` on its own endpoint now, and a block whose
+# endpoint this config cannot resolve still bills (the home's config may supply one).
+check(not proposal._remote(dict(endpoint='http://127.0.0.1:9/v1',
+                                providers={'localeyes': dict(kind='local', endpoint='http://127.0.0.1:8010/v1')},
+                                eyes=dict(provider='localeyes', model='m'))),
+      'propose: eyes on a free local provider is not billed: it spends nothing, so the gate must not ask')
+check(proposal._remote(dict(endpoint='http://127.0.0.1:9/v1', eyes=dict(provider='anthropic', model='m'))),
+      'propose: eyes whose provider this config cannot resolve stays billed: the home may describe a paid one')
+check(proposal._remote(dict(endpoint='http://127.0.0.1:9/v1',
+                            providers={'eyes': dict(kind='anthropic', endpoint='http://127.0.0.1:8765/v1',
+                                                    relay=True)},
+                            eyes=dict(provider='eyes', model='m'))),
+      'propose: eyes through the relay provider stays billed, by the relay flag in its providers entry')
+check(proposal._remote(dict(endpoint='http://127.0.0.1:9/v1', advisor=dict(model='m',
+                                                                         endpoint='https://api.example.com/v1'))),
+      'propose: an advisor block on a remote endpoint is billed')
+check(not proposal._remote(dict(endpoint='http://127.0.0.1:9/v1',
+                                fallback=dict(model='m', endpoint='http://127.0.0.1:8010/v1'))),
+      'propose: a fallback block on a free local endpoint is not billed')
+check(not proposal._remote(dict(endpoint='http://127.0.0.1:9/v1',
+                                providers={'p': dict(endpoint='https://api.example.com/v1')})),
+      'propose: a providers table alone is not a second model: it names endpoints, and the run still needs an endpoint')
+pe3 = S / 'propose-eyes-free'
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false, "providers": {"localeyes": {"kind": "local", "endpoint": "http://127.0.0.1:8010/v1"}}, '
+                    '"eyes": {"provider": "localeyes", "model": "m"}}', '--only', 'read', '--out', str(pe3), '--dry-run')
+check(p.returncode == 0 and 'a real run also needs' not in p.stdout and 'billed through the owner' not in p.stdout,
+      f'propose: a --config whose eyes provider is free runs without --approve-paid ({p.returncode}; {p.stdout[-400:]})')
 # the gate must answer, not crash: a checkout without the resident package made `import proposal` (and so
 # `lab.py --help`) die at import, because the relay's ports were read there (#498 review, rev-muse P1)
 lc = S / 'lab-copy'
@@ -709,6 +739,33 @@ check(p.returncode != 0 and 'ambiguous goal' in (p.stderr + p.stdout)
       f'propose: an ambiguous --goal refuses before anything runs ({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
 check(_resolve(_goal_a[:10]) == 'ok ' + _goal_a,
       f'propose: a prefix one goal answers still resolves to that full id ({_resolve(_goal_a[:10])!r})')
+# `_` and `%` are LIKE wildcards, so a `--goal` carrying one matched ids that do not start with it and - with
+# one hit - resolved to the wrong goal (#498 review, rev-muse P2). The comparison is a literal prefix now:
+# `a_zz` matches no id here, where `abzz111122223333` would have answered it.
+_, _st, _ = proposal._open(ph)
+try:
+    _st.db.execute("INSERT OR REPLACE INTO goals (id, prompt, state, created, updated) "
+                   "VALUES (?, '', 'done', ?, ?)", ('abzz111122223333', time.time(), time.time()))
+    _st.db.commit()
+finally:
+    _st.close()
+
+
+def _resolve_lit(prefix):
+    try:
+        return 'ok ' + proposal.resolve_goal(ph, prefix, _goal_a)
+    except SystemExit as e:
+        return str(e)
+
+
+check(_resolve_lit('a_zz').startswith('unknown goal a_zz')
+      and 'abzz111122223333' not in _resolve_lit('a_zz'),
+      f'propose: a --goal whose `_` is a LIKE wildcard is refused, not resolved to the id it matches '
+      f'({_resolve_lit("a_zz")!r})')
+check(_resolve_lit('%zz').startswith('unknown goal %zz'),
+      f'propose: a --goal whose `%` is a LIKE wildcard is refused ({_resolve_lit("%zz")!r})')
+check(_resolve_lit('abzz') == 'ok abzz111122223333',
+      f'propose: the same id reached by its literal prefix still resolves ({_resolve_lit("abzz")!r})')
 own_goal = S / 'propose-own-goal'
 p = lab('propose', '--sim-home', str(ph), '--record', r_goal['id'], '--brain', 'scripted:solve',
         '--config', '{"sim": false}', '--only', 'read', '--goal', 'g-prop', '--out', str(own_goal), '--dry-run')

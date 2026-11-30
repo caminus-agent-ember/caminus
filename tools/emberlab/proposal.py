@@ -167,7 +167,10 @@ def resolve_goal(home, prefix, own):
         exact = store.db.execute('SELECT id FROM goals WHERE id=?', (prefix,)).fetchone()
         if exact:
             return exact['id']
-        found = [r['id'] for r in store.db.execute('SELECT id FROM goals WHERE id LIKE ? LIMIT 3', (prefix + '%',))]
+        # a literal prefix, not a LIKE pattern: `_` and `%` are wildcards there, so `--goal a_zz` matched
+        # `abzz1111…` and - with one hit - resolved to a goal it does not name (#498 review, rev-muse P2)
+        found = [r['id'] for r in store.db.execute(
+            'SELECT id FROM goals WHERE substr(id, 1, length(?)) = ? LIMIT 3', (prefix, prefix))]
     finally:
         store.close()
     if own.startswith(prefix) and own not in found:
@@ -535,29 +538,65 @@ def is_folder_identity(path):
 # different (or a second) model than the one the plan named (#385 review, Opus P1)
 _BRAIN_KEYS = ('model', 'endpoint', 'provider', 'provider_kind', 'api', 'relay', 'api_key_env', 'advisor',
                'fallback', 'fallbacks', 'providers', 'compaction_model', 'judge_model', 'eyes')
-# the keys that name a *second* model, one this gate cannot see the endpoint of: `eyes` bills every image a non-vision
-# brain reads (advisor.Eyes, through `providers`, normally the owner's relay: capped, but paid), so it is one of them
-# even though it is not the brain that answers the goal (#498 review, rev-muse P1)
-_SECOND_BRAINS = ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model', 'eyes')
+# the keys whose block names a *second* model with an endpoint of its own: `eyes` bills every image a non-vision
+# brain reads (advisor.Eyes), the advisor answers to a person, and a fallback names another brain (#498 review,
+# rev-muse P1)
+_SECOND_BLOCKS = ('eyes', 'advisor', 'fallback')
+# the keys that name a second brain this config cannot put an endpoint to: `relay` marks the primary as the owner's
+# key relay, `compaction_model` names a model whose provider only the catalog knows, and `fallbacks` is Anthropic's
+# server-side fallback in the same call. None of them can be shown free, so they bill (#498 review, rev-muse P2)
+_SECOND_OPAQUE = ('relay', 'compaction_model', 'fallbacks')
 _LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 _OPENCODE = ('opencode-go',)     # catalog.OPENCODE: a relay on loopback that bills all the same
 
 
+def _second_config(cfg, key):
+    """The config of the second brain `cfg[key]` names when this can see its endpoint, else None.
+
+    `eyes` names a *provider* and a model (`advisor.Eyes.cfg`: the provider's `endpoint` from this config's
+    `providers` table); `advisor` and `fallback` carry their own `endpoint`. None means "no endpoint this config
+    shows", which bills: the run's `config.json` is the home's config merged with this one, so a block that names
+    none here may still reach a paid one from the home (#498 review, rev-muse P2).
+    """
+    raw = cfg.get(key)
+    if not (isinstance(raw, dict) and raw.get('model')):
+        return None                     # a block naming no model is the resident's own "off", but at call time it
+                                        # is still `cfg[key]` truthy, so the caller billing it is the cautious read
+    if key == 'eyes':
+        spec = (cfg.get('providers') or {}).get(raw.get('provider'))
+        if not (isinstance(spec, dict) and spec.get('endpoint')):
+            return None                 # a provider this config does not describe: the home may describe it
+        return dict(endpoint=spec['endpoint'], relay=bool(spec.get('relay')),
+                    provider_kind=spec.get('kind'))
+    if raw.get('endpoint'):
+        return {k: raw[k] for k in ('endpoint', 'relay', 'provider_kind') if k in raw}
+    return None
+
+
 def _second(cfg):
-    """Whether `cfg` names a second model, one whose endpoint this gate cannot see.
+    """Whether `cfg` names a second model that bills, by the same `_remote` rule as the brain that answers.
 
-    These keys are about a *different* model than `endpoint` describes - the `eyes` model bills every image, the
-    advisor answers to a person, a fallback and a provider table name brains of their own - so they decide "billed"
-    whichever branch `_remote` would otherwise take. They used to answer only in the no-endpoint branch, and
-    `_merged` gives every `openai:` brain an endpoint (its own url), so a loopback-brain run that also named `eyes`
-    or `judge_model: advisor` slipped through (#498 review, rev-muse P1s).
+    These keys are about a *different* model than `endpoint` describes, so they are classified on their own
+    endpoint rather than on the primary's, whichever branch `_remote` would otherwise take. They used to decide
+    "billed" for every one of them, whatever endpoint it named, so an `eyes` block on a free local provider asked
+    for `--approve-paid` for a run that spends nothing and eroded the gate's signal (#498 review, rev-muse P2).
+    A block whose endpoint this config cannot see stays billed, for the reason `_second_config` gives.
 
-    `judge_model` is read by value: only `'advisor'` moves the judge onto the paid advisor (`judge.py:325`); any
+    `judge_model` is read by value: only `'advisor'` moves the judge onto the advisor (`judge.py:325`); any
     other value keeps it on the agent's own model, so a scripted or local judge stays free.
     """
-    if any(cfg.get(k) for k in _SECOND_BRAINS):
+    for key in _SECOND_BLOCKS:
+        if not cfg.get(key):
+            continue                    # absent, or null/false: the resident's own "off"
+        own = _second_config(cfg, key)
+        if own is None or _remote(own):
+            return True
+    if any(cfg.get(k) for k in _SECOND_OPAQUE):
         return True
-    return cfg.get('judge_model') == 'advisor'
+    if cfg.get('judge_model') == 'advisor':
+        own = _second_config(cfg, 'advisor')
+        return own is None or _remote(own)
+    return False
 
 
 _UNREAD = object()
