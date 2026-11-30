@@ -571,7 +571,8 @@ def _remote(cfg):
 
     The one thing the resident's rule cannot see is that a loopback port is *the owner's key relay*: the relay adds
     the key and bills, and it serves any local client, so `openai:http://127.0.0.1:8766/...` bills with no `relay`
-    key at all. `RELAY_PORTS` is the relay's own list of those ports (#498 review P2-2).
+    key at all. `relay_ports()` is the relay's own list of those ports, or `None` when this install cannot read
+    it, which this call bills (#498 review P2-2, then P1: the read is on use, not at import).
     """
     endpoint = cfg.get('endpoint')
     # a second brain decides "billed" on both branches: `_merged` gives every `openai:` brain an endpoint of its
