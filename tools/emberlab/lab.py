@@ -55,8 +55,10 @@ def cmd_run(a):
     # in every run id and in plan.json: ask first, so both name the model that answers (#385 review P2)
     brains_mod.resolve_all(bs)
     # `runner.execute` merges each arm's config into the run's config.json, so an arm can select a real model that
-    # `--brain` did not: the host choice and the refusal read the arm configs too (#385 review, Opus P1)
-    carried = proposal_mod.carried_brains(*((f'arm {x.name}', x.config) for x in arms))
+    # `--brain` did not: the host choice and the refusal read the arm configs too (#385 review, Opus P1). The paid
+    # flag is decided the same way the resident decides it, over the config each run actually gets (#498 P2-1, P2-2)
+    proposal_mod.classify(bs, arms)
+    carried = proposal_mod.carried_brains(*((f'arm {x.name}', x.config) for x in arms), brains=bs)
     host_kind = hosts_mod.kind(a.host, list(bs) + carried)
     # one rule for both commands (hosts.local_refusal), so `run` and `propose` cannot answer the same command line
     # two ways (#385 review)

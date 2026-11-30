@@ -335,6 +335,38 @@ p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'anth
 check(p.returncode != 0 and '--unsafe-local' in (p.stderr + p.stdout) and not po.exists(),
       f'propose: a paid real brain on the local host needs --unsafe-local too, like lab.py run ({p.returncode}; '
       f'{(p.stderr + p.stdout)[-300:]})')
+# a `--brain` is billed by where its runs actually reach, not by the spec's prefix: `OpenAI.paid` was `relay` and
+# nothing else, so `openai:https://remote#m` spent the owner's key with the gate asking nothing, and a loopback
+# `openai:` brain on one of the key relay's own ports (any local client may spend through it) counted free
+# (#498 review P2-1, P2-2). The dry runs below ask no endpoint (`openai:URL#MODEL` names its model), so no network.
+pb = S / 'propose-billed-brain'
+for spec, why in (('openai:https://example.invalid/v1#m', 'an endpoint off this machine bills'),
+                  ('openai:http://127.0.0.1:8766/v1/openai#m', "a loopback port the owner's key relay listens on bills")):
+    p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', spec,
+            '--config', '{"sim": false}', '--only', 'read', '--out', str(pb))
+    check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pb.exists(),
+          f'propose: {why}, so {spec} does not run without --approve-paid ({p.returncode}; '
+          f'{(p.stderr + p.stdout)[-300:]})')
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'openai:http://127.0.0.1:8766/v1/openai#m',
+        '--config', '{"sim": false}', '--only', 'read', '--out', str(pb), '--dry-run')
+check(p.returncode == 0 and 'a real run also needs --approve-paid' in p.stdout
+      and '**billed through the owner\'s relay: m@http://127.0.0.1:8766/v1/openai**' in p.stdout
+      and 'nothing billed' not in p.stdout and not pb.exists(),
+      f'propose: the plan of a --brain on a relay port names it as billed and what a real run would need '
+      f'({p.returncode}; {p.stdout[-400:]})')
+# `--config '{"provider_kind": "opencode-go"}'` beside a loopback `openai:` brain selects an OpenCode plan, which
+# bills: the gate used to read the `--config` alone and call it free (#498 review P2-1)
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'openai:http://127.0.0.1:9/v1#m',
+        '--config', '{"sim": false, "provider_kind": "opencode-go"}', '--only', 'read', '--out', str(pb))
+check(p.returncode != 0 and '--approve-paid' in (p.stderr + p.stdout) and not pb.exists(),
+      f'propose: a --config selecting an OpenCode plan over a loopback brain is billed, so it needs --approve-paid '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+# and a loopback brain whose runs stay on their own port with no relay key stays free: the rule must not bill
+# every loopback endpoint, or `--approve-paid` becomes noise the owner learns to pass
+p = lab('propose', '--sim-home', str(ph), '--record', r1['id'], '--brain', 'openai:http://127.0.0.1:9/v1#m',
+        '--config', '{"sim": false}', '--only', 'read', '--out', str(pb), '--dry-run')
+check(p.returncode == 0 and 'a real run also needs' not in p.stdout and 'billed through the owner' not in p.stdout,
+      f'propose: a loopback openai brain off the relay ports is not billed ({p.returncode}; {p.stdout[-400:]})')
 # `runner.execute` merges the arm config over the brain's into the run's config.json, so `--config` alone can select
 # a real, billed brain: the plan said "approvals: none" and the run started anyway (#385 review, Opus P1)
 pc = S / 'propose-carried'

@@ -485,6 +485,94 @@ _BRAIN_KEYS = ('model', 'endpoint', 'provider', 'provider_kind', 'api', 'relay',
                'fallback', 'fallbacks', 'providers', 'compaction_model', 'judge_model')
 _LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 _OPENCODE = ('opencode-go',)     # catalog.OPENCODE: a relay on loopback that bills all the same
+def _relay_ports():
+    """Ports on this machine a key relay listens on (or would, by default), per `caminus ember relay`.
+
+    The relay billing lives behind `caminus ember relay status`/`installed`, which reads the owner's systemd units:
+    the lab asks that module rather than keeping its own list of ports. Its imports (`http.server`, `ssl`, the
+    catalog) are the standard library and this checkout. An installation this cannot read is refused rather than
+    guessed at, because a port wrongly called free is a run that bills with no approval (`_remote` in that case
+    treats every endpoint as billed: the cautious answer, since the gate exists to ask, not to allow).
+    """
+    if str(RESIDENT) not in sys.path:
+        sys.path.insert(0, str(RESIDENT))
+    from caminus.ember import relay
+    ports = {v['port'] for v in relay.PROVIDERS.values()}
+    for provider in relay.PROVIDERS:
+        try:
+            unit = relay.installed(provider)
+        except (OSError, KeyError, ValueError):
+            unit = None
+        if unit and unit.get('port'):
+            ports.add(int(unit['port']))
+    return frozenset(ports)
+
+
+RELAY_PORTS = _relay_ports()
+
+
+def _endpoint_port(endpoint):
+    """The port a URL names, or None when it names none (the scheme's default) or cannot be read."""
+    try:
+        return urllib.parse.urlsplit(endpoint.rstrip('/')).port
+    except ValueError:
+        return None
+
+
+def _remote(cfg):
+    """Whether the brain the merged config `cfg` describes bills, by the resident's own rule (`model.is_remote`).
+
+    `model.is_remote` answers the question the resident already answers in `runtime`/`brain`: an endpoint off this
+    machine, one carrying `relay: true`, or an OpenCode plan (whose relay listens on loopback with or without
+    `--relay`). One rule, so the gate here and the resident cannot disagree (#498 review P2-1). A config that names
+    no endpoint is not a brain this call can judge (`is_remote` would read `None` as off-machine), so the second-
+    brain keys answer for it, as they did before.
+
+    The one thing the resident's rule cannot see is that a loopback port is *the owner's key relay*: the relay adds
+    the key and bills, and it serves any local client, so `openai:http://127.0.0.1:8766/...` bills with no `relay`
+    key at all. `RELAY_PORTS` is the relay's own list of those ports (#498 review P2-2).
+    """
+    endpoint = cfg.get('endpoint')
+    if not (isinstance(endpoint, str) and endpoint):
+        # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may
+        # be anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an
+        # empty value (`{"fallback": []}`, `{"relay": false}`) names no model (#465 review P2)
+        return any(cfg.get(k) for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
+    try:
+        if str(RESIDENT) not in sys.path:
+            sys.path.insert(0, str(RESIDENT))
+        from caminus.ember.resident import model as model_mod
+    except ImportError:
+        # a checkout without the resident package: keep the conservative half of the rule rather than calling
+        # everything free
+        model_mod = None
+    if model_mod is not None:
+        paid = model_mod.is_remote(cfg)
+    else:
+        host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
+        paid = host not in _LOOPBACK or bool(cfg.get('relay')) or cfg.get('provider_kind') in _OPENCODE
+    if not paid:
+        try:
+            host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
+        except ValueError:
+            return True                      # not a URL this can read: assume the cautious answer
+        port = _endpoint_port(endpoint)
+        if host in _LOOPBACK and port is not None and port in RELAY_PORTS:
+            return True                      # a loopback port is the owner's key relay: it bills
+    return paid
+
+
+def _merged(brain, cfg):
+    """The config a run of `brain` gets when the arm's `cfg` is merged over it.
+
+    `runner.execute` writes `{**brain.config(), **arm.config}` over the `init` config, and `init` was given the
+    brain's own `--endpoint`, so the run reaches the brain's address unless the arm's config names another
+    (#498 review P2-1).
+    """
+    out = dict(getattr(brain, 'config', dict)() or {}, **(cfg or {}))
+    if getattr(brain, 'url', None) and 'endpoint' not in (cfg or {}):
+        out['endpoint'] = brain.url
+    return out
 
 
 class Carried:
@@ -497,24 +585,30 @@ class Carried:
         return f'{self.source} ({", ".join(self.keys)})'
 
 
-def _carried_paid(cfg):
-    """Whether the brain a config selects bills, by the same rule the resident uses (model.is_remote)."""
-    endpoint = cfg.get('endpoint')
-    if isinstance(endpoint, str) and endpoint:
-        try:
-            host = urllib.parse.urlsplit(endpoint.rstrip('/')).hostname
-        except ValueError:
-            return True                      # not a URL this can read: assume the cautious answer
-        if host in _LOOPBACK and not cfg.get('relay') and cfg.get('provider_kind') not in _OPENCODE:
-            return False                     # the owner's own server on this machine, no relay: nothing bills
-        return True
-    # a relay, an advisor, a fallback or a provider table names another model, and one this cannot see (it may be
-    # anywhere): both gates, as the review asked - "real and paid unless shown otherwise". A key with an empty
-    # value (`{"fallback": []}`, `{"relay": false}`) names no model at all, so it is not one of these (#465 review P2)
-    return any(cfg.get(k) for k in ('relay', 'advisor', 'fallback', 'fallbacks', 'providers', 'compaction_model'))
+def classify(brains, arms):
+    """Mark each `--brain` billed when the config its runs get would bill: `brains.Brain.paid`, from one rule.
+
+    `runner.execute` starts a run with `{**brain.config(), **arm.config}` merged over the `init` config, so the brain
+    that answers has the *brain's* endpoint and whichever model/provider keys the arm's config added. `OpenAI.paid`
+    was `relay` and nothing else, so `openai:https://remote/v1#m` billed directly with the gate asking nothing, and a
+    loopback `openai:` brain whose `--config` names an OpenCode plan billed with the gate calling it free (#498
+    review P2-1, P2-2). Counting the arm's config here means `--approve-paid` is asked exactly when a run bills.
+    """
+    for b in brains:
+        own = str(getattr(b, 'url', '') or '').rstrip('/')
+        for arm in arms:
+            named = str((arm.config or {}).get('endpoint') or '').rstrip('/')
+            if named and named != own:
+                continue       # the arm's config sends this run to another endpoint: `carried_brains` reports it
+            if _remote(_merged(b, arm.config)):
+                b.paid = True
+                break
+        else:
+            b.paid = getattr(b, 'paid', False) or False
+    return brains
 
 
-def carried_brains(*named):
+def carried_brains(*named, brains=()):
     """Brains a config override selects, classified like a `--brain` spec; each `named` is (label, dict).
 
     `runner.execute` merges the arm's config over the brain's into the run's config.json (`:264`), and the resident
@@ -523,6 +617,11 @@ def carried_brains(*named):
     local host while the plan printed "approvals: none" (#385 review, Opus P1). The gate and the plan classify these
     now, and both gates apply: a config carrying a real brain makes the host `agent` (or needs `--unsafe-local`), and
     one carrying a billed brain needs `--approve-paid`.
+
+    `brains` are the `--brain` spec's brains: the config is merged over the one it would run with, because the run
+    reaches the brain's own endpoint (`init --endpoint`) wherever the config names none, and a loopback endpoint is
+    billed when it is the owner's relay port (#498 review P2-1, P2-2). A label's own config is compared against
+    every brain, since `runner.execute` gives each run the same arm config.
 
     An `--env` cannot select a brain: the resident reads `api_key_env` from config and looks that name up in its
     environment (`model.is_remote`/`Model._key`), so a value there only feeds the brain the config or `init` already
@@ -536,7 +635,8 @@ def carried_brains(*named):
         # a "real model" the config never chose, and forced `--unsafe-local` for nothing (#465 review P2)
         keys = [k for k in _BRAIN_KEYS if cfg.get(k)]
         if keys:
-            out.append(Carried(label, keys, True, _carried_paid(cfg)))
+            paid = any(_remote(_merged(b, cfg)) for b in brains) if brains else _remote(cfg)
+            out.append(Carried(label, keys, True, paid))
     return out
 
 
@@ -614,6 +714,7 @@ def plan_md(prop, suite, brains, arms, repeats, out, tasks, host=None, timeout=N
              '- approvals: ' + (', '.join(approvals) if approvals else
                                 'none (a model is still selected by --config: see below)'
                                 if any(c.real or c.paid for c in carried) else
+                                'none (billed: see below)' if paid else
                                 'none (nothing billed, no real model runs as you)'),
              f"- brains: {', '.join(b.label() for b in brains)}"
              + (' (?@ is asked for its model when the run starts: a dry run asks no endpoint)' if unresolved else ''),
@@ -733,9 +834,12 @@ def cmd_propose(a, run, run_defaults=None):
     # name a digest the printed plan does not show if the suite changed in between (it is the identity, not a label)
     suite_digest = runner.suite_sha(suite)
     # `runner.execute` merges {**brain.config(), **arm.config} into the run's config.json, so a `--config` can name a
-    # different brain than `--brain` did: classify it with the brains before the plan says "approvals: none" (#385
-    # review, Opus P1). `--env` cannot select a brain (see carried_brains), so only the config dicts are read.
-    carried = carried_brains(('--config', prop.get('config')), ('--base-config', prop.get('base_config')))
+    # different brain than `--brain` did, and a run reaches the *brain's* own endpoint wherever the config names none:
+    # classify both before the plan says "approvals" anything (#385 review, Opus P1; #498 review P2-1, P2-2). `--env`
+    # cannot select a brain (see carried_brains), so only the config dicts are read.
+    classify(brains, arms)
+    carried = carried_brains(('--config', prop.get('config')), ('--base-config', prop.get('base_config')),
+                             brains=brains)
     plan_text = plan_md(prop, suite, brains, arms, a.repeats, out, len(tasks),
                         host=hosts_mod.kind(a.host, list(brains) + carried), timeout=suite.get('timeout', 1500),
                         unlocked=' or '.join(f for f in approvals or () if f != '--approve-paid'),
