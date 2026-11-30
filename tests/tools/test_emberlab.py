@@ -1416,13 +1416,14 @@ check(_why == '' and p.returncode != 0 and 'holds a different experiment' in (p.
       and 'approvals' in (p.stderr + p.stdout),
       f'run: --unsafe-local the folder recorded is still part of the identity, so a run without it is refused '
       f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
-# every flag the resume may print must be one `run`'s parser accepts: a flag added to `APPROVAL_FLAGS` alone would
-# print a resume `run` rejects, the defect just above in its general form
-_accepted = {a_ for a_ in lab_mod.add_run_args(argparse.ArgumentParser(add_help=False), required=False)._actions
-             for a_ in a_.option_strings}
-check(set(proposal.RUN_APPROVALS) <= _accepted and '--approve-paid' not in _accepted,
-      f'run: every flag a resume may print is in `run`\'s parser, and the propose-only one is not '
-      f'(RUN_APPROVALS={proposal.RUN_APPROVALS})')
+# `RUN_APPROVALS` must be exactly the approval flags `run`'s parser accepts: a flag added to both `APPROVAL_FLAGS`
+# and the parser but not here would be silently dropped from the resume, and one added here but not there would
+# print a resume `run` rejects - the defect just above in either direction. A subset test passes that first case.
+_accepted = {o for a_ in lab_mod.add_run_args(argparse.ArgumentParser(add_help=False), required=False)._actions
+             for o in a_.option_strings}
+check(set(proposal.RUN_APPROVALS) == _accepted & set(proposal.APPROVAL_FLAGS),
+      f'run: `run` accepts exactly the approval flags a resume may print '
+      f'(RUN_APPROVALS={proposal.RUN_APPROVALS}; accepted={sorted(_accepted & set(proposal.APPROVAL_FLAGS))})')
 # an `openai:URL` brain with no #MODEL is asked for the model it lists before any identity is built: its label used to
 # be `?@URL`, so a model swapped between an errored run and its rerun passed arms_mismatch and the folder never named
 # the model that answered (#385 review P2). The same resolve runs for `run` and `propose` (brains.resolve_all).
