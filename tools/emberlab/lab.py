@@ -50,6 +50,17 @@ import sessions                # noqa: E402
 def cmd_run(a):
     suite = runner.load_suite(a.suite)
     arms = runner.load_arms(a.arm, a.arms)
+    # `--arms` naming a folder `propose` claimed makes this run reuse that folder's ids, and each run's
+    # `host.fresh` rmtrees the folder a same-id run is using: a run started by hand had no way to notice the
+    # `propose` that owns it, so it ran and billed alongside it (#498 review, rev-muse P2-2). Take the same
+    # lock the claim takes. `propose` sets `lock_held`: it holds the lock itself and starts its runs here.
+    # A hand-written arm map is not a claimed folder and stays as shareable as before.
+    # the fd stays referenced for the whole run: closing it would release the flock the moment the claim ended
+    folder_lock = None
+    if a.arms and not getattr(a, 'lock_held', False) and proposal_mod.is_folder_identity(a.arms):
+        folder_lock, busy = proposal_mod.claim_lock(a.arms, 'run')
+        if busy:
+            raise SystemExit(busy)
     bs = [brains_mod.parse(s, a.parallel) for s in a.brain]
     # an `openai:URL` brain with no `#MODEL` labels itself `?@URL` until its endpoint is asked, and that label is
     # in every run id and in plan.json: ask first, so both name the model that answers (#385 review P2)

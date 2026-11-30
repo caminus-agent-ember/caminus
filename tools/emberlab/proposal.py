@@ -147,6 +147,39 @@ def load_record(home, rid):
         store.close()
 
 
+def resolve_goal(home, prefix, own):
+    """The one full goal id `prefix` names, or a SystemExit naming why it names none or several.
+
+    A short id is a prefix, as `say --goal` resolves one (`Store.resolve`), but the comparison has to end between
+    full ids: `rec.goal.startswith(arg)` accepted `--goal abcd` for a record in `abcd1234…` while another goal
+    `abcd9999…` matched it too, so the flag named two goals and the command said ok (#498 review, rev-muse P2-1).
+    The store's goals are the authority; the record's own goal counts even when the log holds no row for it (a
+    record whose home had its goals table trimmed), since that is the id `sim.observe` falls back to.
+    """
+    if prefix == own:
+        return own
+    try:
+        sim, store, rt = _open(home, write=False)
+    except sqlite3.Error as e:
+        raise SystemExit(f'the SIM store in {Path(home).expanduser().resolve()} could not be read ({e}): nothing was '
+                         f'changed')
+    try:
+        exact = store.db.execute('SELECT id FROM goals WHERE id=?', (prefix,)).fetchone()
+        if exact:
+            return exact['id']
+        found = [r['id'] for r in store.db.execute('SELECT id FROM goals WHERE id LIKE ? LIMIT 3', (prefix + '%',))]
+    finally:
+        store.close()
+    if own.startswith(prefix) and own not in found:
+        found.append(own)
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise SystemExit(f'unknown goal {prefix}: --goal must name the goal the record lives in, so nothing was run')
+    raise SystemExit(f'ambiguous goal {prefix} matches {", ".join(sorted(found))}: pass more of the id, or drop '
+                     f'--goal to record the observation where the prediction lives')
+
+
 def write_observation(home, rid, observed, eval_context='', prediction_error='', goal=None):
     """Append the outcome to the record the arms measured: one new version, status 'observed'.
 
@@ -455,7 +488,7 @@ def claim_folder(arms_file, spec):
     return why
 
 
-def claim_lock(arms_file):
+def claim_lock(arms_file, holder='propose'):
     """The folder's exclusive lock, held from the claim until the observation is written; or the refusal, and -1.
 
     `claim_folder` makes a *second identical* command compare equal, and each `lab.py run` reads its `done` set
@@ -463,6 +496,11 @@ def claim_lock(arms_file):
     run is using, and the owner is billed twice for one experiment (#385 review P2). An advisory `flock` on
     `arms.json` turns the second command into a refusal instead: the file exists once the folder is claimed and
     is never rewritten, so the lock stays on the folder's identity for as long as the first command holds it.
+
+    `holder` names the command in the refusal (a hand-started `run` reaches the same lock, so the sentence has to
+    say which one holds it). The lock covers both commands that can reuse a folder: `propose` from the claim to
+    the observation, and `lab.py run --arms <a folder's arms.json>` for the run's whole process, since a run started
+    by hand has the same `host.fresh` over the same ids (#498 review, rev-muse P2-2).
 
     `LOCK_NB` is the point: waiting would put a second run behind the first and still bill it. A filesystem
     without advisory locks fails the `flock` call, which is a refusal too, naming it.
@@ -475,9 +513,21 @@ def claim_lock(arms_file):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
         os.close(fd)
-        return -1, (f'{arms_file} is locked by another `propose` ({e.strerror or e}): one command owns a folder '
+        return -1, (f'{arms_file} is locked by another `{holder}` ({e.strerror or e}): one command owns a folder '
                     'until its record closes, so let it finish (or use a fresh --out)')
     return fd, ''
+
+
+def is_folder_identity(path):
+    """Whether `--arms FILE` is a folder `propose` claimed rather than a hand-written arm map.
+
+    Only a claimed folder holds run folders a `propose` may be using, so only its file is worth locking; a
+    hand-written map has no `arms` key and two runs may share it as before (#498 review, rev-muse P2-2).
+    """
+    try:
+        return _is_spec(json.loads(Path(path).read_text()))
+    except (OSError, ValueError):
+        return False
 
 
 # the config keys that choose *which* brain runs: an arm is built from one `--brain` spec, but `runner.execute`
@@ -856,10 +906,17 @@ def cmd_propose(a, run, run_defaults=None):
     # (#385 review P2). A short id is a prefix, as `say --goal` resolves one; a record with no goal takes the one
     # given, since that is the id `sim.observe` falls back to.
     rec_goal = rec.get('goal') or ''
-    if a.goal and rec_goal and not (rec_goal == a.goal or rec_goal.startswith(a.goal)):
-        raise SystemExit(f'SIM record {a.record} lives in goal {rec_goal[:8]}, not {a.goal[:8]}: an observation is '
-                         'appended to the record\'s own goal, so --goal cannot move it (drop --goal to record the '
-                         'observation where the prediction lives)')
+    if a.goal and rec_goal:
+        # Compare full ids, resolved against the goals the log actually holds: comparing the record's id with the raw
+        # prefix accepted `--goal abcd` for a record in `abcd1234…` while another goal `abcd9999…` matched it too, so
+        # the flag named two goals and the command said ok (#498 review, rev-muse P2-1). `Store.resolve` is the
+        # resident's own rule (`say --goal` resolves with it), so an ambiguous or unknown prefix is refused here for
+        # the reason it is refused there, not guessed at.
+        named = resolve_goal(home, a.goal, rec_goal)
+        if named != rec_goal:
+            raise SystemExit(f'SIM record {a.record} lives in goal {rec_goal[:8]}, not {named[:8]}: an observation is '
+                             'appended to the record\'s own goal, so --goal cannot move it (drop --goal to record the '
+                             'observation where the prediction lives)')
     try:
         prop = dict(rec, config=_json_arg(a.config, 'config'), env=_json_arg(a.env, 'env'),
                     base_config=_json_arg(a.base_config, 'base-config'), base_env=_json_arg(a.base_env, 'base-env'))
@@ -983,6 +1040,10 @@ def cmd_propose(a, run, run_defaults=None):
             if k not in RUN_OWNS and hasattr(a, k):
                 setattr(runs, k, getattr(a, k))
         runs.arms, runs.out = str(arms_file), str(out)
+        # `run` takes the folder's lock unless the caller already holds it: this command took it above, and a second
+        # `flock` on a second open file description of the same file (even in this process) would fail with
+        # EWOULDBLOCK and turn our own run into a refusal (#498 review, rev-muse P2-2)
+        runs.lock_held = True
         if run(runs):
             raise SystemExit('a run ended in error: the record stays open (rerun the same command into the same folder)')
         # the digest the folder claimed is the digest the runs must have used, and `lab.py run` re-reads the suite: an edit

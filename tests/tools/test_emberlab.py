@@ -664,12 +664,51 @@ r_goal = sim_record(ph, status='proposed')
 wrong_goal = S / 'propose-wrong-goal'
 p = lab('propose', '--sim-home', str(ph), '--record', r_goal['id'], '--brain', 'scripted:solve',
         '--config', '{"sim": false}', '--only', 'read', '--goal', 'g-other', '--out', str(wrong_goal))
-check(p.returncode != 0 and 'lives in goal' in (p.stderr + p.stdout) and 'not g-other' in (p.stderr + p.stdout)
+check(p.returncode != 0 and 'unknown goal g-other' in (p.stderr + p.stdout)
+      and 'nothing was run' in (p.stderr + p.stdout)
       and 'g-other' not in proposal.load_record(ph, r_goal['id'])['goal']
       and not (wrong_goal / 'results.jsonl').exists()
       and proposal.load_record(ph, r_goal['id'])['status'] == 'proposed',
       f"propose: a --goal other than the record's own is refused before anything runs ({p.returncode}; "
       f'{(p.stderr + p.stdout)[-300:]})')
+# a short id is a prefix, and the comparison has to end between full ids: `rec.goal.startswith('abcd')`
+# accepted `--goal abcd` for a record in `abcd1234…` while another goal `abcd9999…` matched it too, so the
+# flag named two goals and the command said ok (#498 review, rev-muse P2-1). Two goals sharing a prefix
+# are refused as ambiguous, naming both; a prefix only one goal answers still resolves.
+_amb = 'bc85e644'
+_goal_a = _amb + '1111222233334444'
+_goal_b = _amb + '9999888877776666'
+r_amb = sim_record(ph, status='proposed')
+# a second and a third queued goal with chosen ids, so two share a prefix: `sim.record` only writes the log,
+# the queue comes from the store, and `resolve_goal` reads the queue
+_, _st, _ = proposal._open(ph)
+try:
+    for _gid in (_goal_a, _goal_b):
+        _st.db.execute('INSERT INTO goals(id,prompt,state,messages,created,updated) VALUES(?,?,?,?,?,?)',
+                       (_gid, 'a goal of the prefix pair', 'queued', '[]', time.time(), time.time()))
+    _st.db.commit()
+finally:
+    _st.close()
+
+
+def _resolve(prefix):
+    try:
+        return 'ok ' + proposal.resolve_goal(ph, prefix, _goal_a)
+    except SystemExit as e:
+        return str(e)
+
+
+check(_resolve(_amb).startswith('ambiguous goal')
+      and _goal_a in _resolve(_amb) and _goal_b in _resolve(_amb),
+      f'propose: a --goal prefix naming two goals is refused, naming both ({_resolve(_amb)!r})')
+p = lab('propose', '--sim-home', str(ph), '--record', r_amb['id'], '--brain', 'scripted:solve',
+        '--config', '{"sim": false}', '--only', 'read', '--goal', _amb, '--out', str(S / 'propose-amb'))
+check(p.returncode != 0 and 'ambiguous goal' in (p.stderr + p.stdout)
+      and _goal_a[:8] in (p.stderr + p.stdout) and not (S / 'propose-amb' / 'results.jsonl').exists()
+      and proposal.load_record(ph, r_amb['id'])['status'] == 'proposed',
+      f'propose: an ambiguous --goal refuses before anything runs ({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+check(_resolve(_goal_a[:10]) == 'ok ' + _goal_a,
+      f'propose: a prefix one goal answers still resolves to that full id ({_resolve(_goal_a[:10])!r})')
 own_goal = S / 'propose-own-goal'
 p = lab('propose', '--sim-home', str(ph), '--record', r_goal['id'], '--brain', 'scripted:solve',
         '--config', '{"sim": false}', '--only', 'read', '--goal', 'g-prop', '--out', str(own_goal), '--dry-run')
@@ -1170,6 +1209,31 @@ except SystemExit as e:
 check('a run ended in error' in err14 and while_running and 'locked by another' in while_running[0]
       and proposal.load_record(ph, r14['id'])['status'] == 'proposed',
       f'propose: the folder stays locked while its arms run, so a second command cannot join ({while_running!r})')
+# the lock only guarded `propose`: a `lab.py run --arms <folder>/arms.json` started by hand read the same ids the
+# claim's runs were using, and each run's `host.fresh` rmtreed the folder of the same-id run, so the owner was billed
+# for an experiment a second command was interleaved into (#498 review, rev-muse P2-2). `run` takes the same lock
+# when its `--arms` names a claimed folder; a hand-written arm map has no `arms` key and stays shareable.
+r_lock = sim_record(ph, status='proposed')
+locked_folder = S / 'run-locked'
+locked_folder.mkdir(parents=True, exist_ok=True)
+why_lock = proposal.claim_folder(locked_folder / 'arms.json',
+                                 proposal.arms_spec([runner.Arm('base', ROOT)], dict(suite='basic', only=['read'])))
+check(why_lock == '' and proposal.is_folder_identity(locked_folder / 'arms.json'),
+      f'propose: a claimed folder is a folder identity, so a hand-started run over it can be refused ({why_lock!r})')
+held_run, busy_run = proposal.claim_lock(locked_folder / 'arms.json')
+hand_out = S / 'run-locked-hand'
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(locked_folder / 'arms.json'),
+        '--only', 'read', '--out', str(hand_out))
+check(held_run != -1 and busy_run == '' and p.returncode != 0 and 'locked by another' in (p.stderr + p.stdout)
+      and '`run`' in (p.stderr + p.stdout) and not (hand_out / 'results.jsonl').exists(),
+      f'propose: `run --arms` over a folder another command holds is refused, and writes no rows '
+      f'({p.returncode}; {(p.stderr + p.stdout)[-300:]})')
+os.close(held_run)
+p = lab('run', '--suite', 'basic', '--brain', 'scripted:solve', '--arms', str(locked_folder / 'arms.json'),
+        '--only', 'read', '--out', str(hand_out))
+check(p.returncode == 0 and (hand_out / 'results.jsonl').exists(),
+      f'propose: the same `run --arms` goes through once the lock is closed ({p.returncode}; '
+      f'{(p.stderr + p.stdout)[-300:]})')
 # an `openai:URL` brain with no #MODEL is asked for the model it lists before any identity is built: its label used to
 # be `?@URL`, so a model swapped between an errored run and its rerun passed arms_mismatch and the folder never named
 # the model that answered (#385 review P2). The same resolve runs for `run` and `propose` (brains.resolve_all).
