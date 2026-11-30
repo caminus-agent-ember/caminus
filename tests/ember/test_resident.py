@@ -3754,6 +3754,16 @@ for line in sys.stdin:
             # a parent with no deadline leaves the configured maximum alone
             open_ended=rt.store.enqueue('q')
             self.assertEqual(delegate.prepare(rt,dict(task='t',done_check='d'),open_ended)['max_seconds'],600)
+            # a parent whose deadline already passed gets a refusal, not a 1 s child: the clamp handed back a
+            # window that did not exist, so the child was capped before its first turn and the refusal named
+            # nothing (#382 review, rev-muse P2)
+            late=rt.store.enqueue('r',max_seconds=30)
+            rt.store.update(late,deadline=time.time()-.5)
+            with self.assertRaises(ValueError) as caught:
+                delegate.prepare(rt,dict(task='t',done_check='d'),late)
+            msg=str(caught.exception)
+            self.assertIn('out of time',msg)
+            self.assertIn('deadline',msg,'the refusal says what ran out')
         finally:rt.mail.close();rt.store.close()
 
     def test_a_catalog_child_does_not_inherit_the_parents_api_key_env(self):

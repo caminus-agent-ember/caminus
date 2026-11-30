@@ -30,7 +30,8 @@ from inside another goal:
   message named a delegate read as capped), and never the clock (a goal the watchdog paused past its deadline
   read as the deadline ending it) (#382 review);
 
-- the count is capped too: start() counts the children this parent still has **running** (`outcome=''`) and
+- the count is capped too: start() counts the children this parent still has **running** (`ifnull(outcome,'')=''`,
+  the same predicate store.workers() reads) and
   refuses past `delegate_max_children` (4 by default), so a parent cannot grow an unbounded tree and a finished
   child does free its slot, as the refusal says. A child's row is closed on every exit, a crash included, so a
   run that died cannot wedge its parent at the limit;
@@ -348,7 +349,15 @@ def prepare(rt, args, parent=None):
         r = rt.store.db.execute('SELECT deadline FROM goals WHERE id=?', (parent,)).fetchone()
         left = (r['deadline'] if r else None)
         if left:
-            secs = max(1, min(secs, int(left - time.time())))
+            # a parent whose deadline has already passed gets a refusal, not a 1 s child: the clamp read as a real
+            # window when there was none to give, and the child would be capped before its first turn
+            # (#382 review, rev-muse P2).
+            remaining = int(left - time.time())
+            if remaining < 1:
+                raise ValueError('this goal is out of time (its deadline has passed), so it cannot delegate: a '
+                                 'child would get no turn. Do this work yourself, or ask your human to extend the '
+                                 'goal')
+            secs = min(secs, remaining)
     model, who = _brain(rt, args)
     return dict(task=task, done=done, role=role, cap_usd=cap, max_steps=steps, max_seconds=secs,
                 model=model, who=who)
@@ -374,7 +383,11 @@ def start(rt, parent, args, prepared=None):
     result, which the runtime resolves before BEGIN (#382 review)."""
     p = prepared or prepare(rt, args)
     limit = _limit(rt, 'delegate_max_children')
-    used = rt.store.db.execute("SELECT count(*) FROM delegates WHERE parent=? AND outcome=''",
+    # the same predicate `store.workers()` uses for "open" (`delegate_done` is the only writer of a non-empty
+    # outcome, so no row is NULL today - but the child limit must not depend on that). Two spellings of the same
+    # question in one module is how a future NULL-writing path would silently exceed delegate_max_children
+    # (#382 review, rev-muse P2).
+    used = rt.store.db.execute("SELECT count(*) FROM delegates WHERE parent=? AND ifnull(outcome,'')=''",
                                (parent,)).fetchone()[0]
     if used >= limit:
         raise ValueError('this goal has %d delegate children still running (delegate_max_children): their '
