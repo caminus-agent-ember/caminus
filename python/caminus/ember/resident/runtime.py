@@ -2807,9 +2807,12 @@ class Runtime:
                                                 effort=self.config.get('effort'), changed=changed))
 
     def _tick(self, gid):
-        # A child ticks on the brain its parent gave it (delegate_models). It is one brain per turn, but the
-        # resident's own next turn must run on the resident's brain: `self.model` is what Brains.choose returns
-        # when there is one brain, so a wait=false child left the resident on the child's (cheaper) brain, uncapped.
+        # A child ticks on the brain its parent gave it (delegate_models). It is one brain per tick, not only per
+        # model call: a queued action is dispatched before the turn's brain is chosen, and `finish` runs the judge
+        # (`judge.review` -> `rt.model.complete`, and `rt.model.config['vision']` for the brief), so a child calling
+        # `finish` on its cheap brain billed the resident's paid one. The resident's own next turn must also run on
+        # the resident's brain: `self.model` is what Brains.choose returns when there is one brain, so a wait=false
+        # child left the resident on the child's (cheaper) brain, uncapped.
         if gid not in self.delegate_models:
             return self._tick_body(gid)
         resident = self.model
@@ -2820,6 +2823,10 @@ class Runtime:
 
     def _tick_body(self, gid):
         self._follow_config()
+        # `_follow_config` may have swapped `self.model` for a /model write; the child's brain is the one that
+        # runs its tick, so it is asserted again here (the queued-action path never reaches the turn's own set).
+        if gid in self.delegate_models:
+            self.model = self.delegate_models[gid]
         g = self.store.goal(gid)
         leases.sweep(self)                    # a lease ends with its goal, wherever the goal stopped
         if g['state'] in ('completed','cancelled','paused','error','waiting_plan','waiting_children'):

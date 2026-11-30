@@ -10659,6 +10659,43 @@ for line in sys.stdin:
             self.assertEqual(calls,[child,gid],'a parent\'s tick is not wrapped')
         finally:rt.mail.close();rt.store.close()
 
+    def test_a_childs_queued_action_runs_on_the_childs_brain(self):
+        # #384 review P2-1: `_tick_body` set `self.model` to the goal's brain only on the way to a model turn, after
+        # the pending-action branch. A child's queued `finish` therefore ran `judge.review` on whatever brain the
+        # resident's last turn left in `rt.model`: the child's own model calls were cheap, but the judge's call (and
+        # its `vision` flag) billed the parent's paid brain. The whole child tick runs on the child's brain now.
+        rt=Runtime(self.home)
+        try:
+            parent=rt.store.enqueue('p')
+            child=rt.store._enqueue('c',kind='delegate')
+            rt.store.delegate_add(child,parent,'','','worker',0.5)
+            rt.store.update(child,done_check='the flag file is there')
+            rt.store.event('verified',{},child)          # the check was exercised since the last steer
+            class Paid:
+                config=dict(model='paid-remote',provider='remote',vision=False);last_call={}
+                def context_size(self):return 65536
+                def tokens(self,m,t):return 0
+                def complete(self,messages,tools=None,max_tokens=None,on_delta=None,**k):
+                    raise AssertionError('the judge must not run on the resident\'s paid brain')
+            class Cheap:
+                config=dict(model='local-cheap',provider='local',vision=False);last_call={}
+                calls=[]
+                def context_size(self):return 32768
+                def tokens(self,m,t):return 0
+                def complete(self,messages,tools=None,max_tokens=None,on_delta=None,**k):
+                    self.calls.append(messages)
+                    return dict(content='{"verdict": "met", "reason": "the flag is described"}')
+            paid=Paid();cheap=Cheap()
+            rt.model=rt.primary=paid
+            rt.delegate_models[child]=cheap
+            rt.loop_gates=True;rt.judge=True
+            rt.store.db.execute('INSERT INTO actions(id,goal,call_id,name,args,state) VALUES(?,?,?,?,?,?)',
+                                ('a1',child,'c1','finish',json.dumps(dict(summary='the flag file holds the flag')),'pending'))
+            rt._tick(child)
+            self.assertTrue(cheap.calls,'the judge\'s call ran on the child\'s brain')
+            self.assertEqual(rt.store.goal(child)['state'],'completed')
+        finally:rt.mail.close();rt.store.close()
+
     def test_collect_settles_a_child_outside_the_write_transaction(self):
         # #384 review P2: collect ran inside _action's write transaction, and settle writes the child's own goal
         # row, so the nested BEGIN raised and every collect failed. It is dispatched after the transaction now.
