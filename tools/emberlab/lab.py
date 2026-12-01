@@ -105,9 +105,11 @@ def cmd_run(a):
     # a run that ended in error (an SSH drop, an upload failure, a brain outage) runs again; a finished one is skipped.
     # An error whose counterpart arm ran without one came with the arm, and is that arm's result: rerunning it would
     # bill the same broken arm again for an answer the A/B already has (#385 review, Opus P2)
-    done = ({r['id'] for r in report_mod.load(out) if r.get('state') != 'error'}
-            | {i for i, c in report_mod.counted_errors(report_mod.load(out)).items() if c}
-            if not a.rerun else set())
+    # `done` and the counted errors are one reading of the rows: load them once (rev-muse P2, #498). The table at the
+    # end reads again on purpose — it can hold rows this run wrote.
+    prior = [] if a.rerun else report_mod.load(out)
+    done = ({r['id'] for r in prior if r.get('state') != 'error'}
+            | {i for i, c in report_mod.counted_errors(prior).items() if c})
     todo = [r for r in runs if r['id'] not in done]
     # an arm's own config can carry a billed brain too, and `run` has no --approve-paid to ask for: name it here
     paid = [b.label() for b in list(bs) + carried if getattr(b, 'paid', False)]

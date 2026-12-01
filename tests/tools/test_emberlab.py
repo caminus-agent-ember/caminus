@@ -126,6 +126,31 @@ res.write_text('\n'.join([json.dumps(first)] + lines[1:]) + '\n')
 p = lab('run', '--suite', 'basic', '--brain', 'scripted:' + first['brain'].split(':')[-1], '--out', str(out))
 check('(1 to do)' in p.stdout and {r['id']: r for r in report.load(out)}[first['id']].get('state') != 'error',
       f'resume: a run that ended in error runs again ({p.stdout[-200:]})')
+# `done` is one reading of the folder's rows, not two: `cmd_run` called `report.load` for the finished ids and again
+# for `counted_errors`, so the two halves of one decision could disagree about a row written between them, and the
+# file was parsed twice on every run (#498 review, rev-muse P2). Count the reads at their source: `done` costs one,
+# and the closing table's read (which must see this run's own rows) is the only other.
+import lab as lab_mod  # noqa: E402  (the section below imports it too; this block needs it first)
+_loads = []
+_real_load = report.load
+report.load = lambda d: (_loads.append(d), _real_load(d))[1]
+try:
+    ka = lab_mod.run_defaults()
+    ka.suite, ka.brain, ka.out = 'basic', ['scripted:solve'], str(out)
+    rc = lab_mod.cmd_run(ka)
+finally:
+    report.load = _real_load
+check(rc == 0 and len(_loads) == 2 and _loads[0] == Path(out),
+      f'run: `done` reads the folder once, not twice (loads={len(_loads)}; rc={rc})')
+ka.rerun = True
+_loads.clear()
+report.load = lambda d: (_loads.append(d), _real_load(d))[1]
+try:
+    rc = lab_mod.cmd_run(ka)
+finally:
+    report.load = _real_load
+check(rc == 0 and len(_loads) == 1,
+      f'run: --rerun reads nothing to decide what is done, only its closing table (loads={len(_loads)}; rc={rc})')
 
 # ---- compare
 arms = S / 'arms.json'
