@@ -994,8 +994,10 @@ def _close(rt, parent, report):
                 ', verified' if report['verified'] else '',
                 (', changed ' + ', '.join(report['files'][:5])) if report.get('files') else ''),
                 eval_context='delegate child (%s)' % (row.get('role') or 'worker'))
-        except Exception:
-            pass                          # the record is a record, never a gate on the report
+        except Exception as e:            # (a broken record is logged and never a gate on the report)
+            from .store import log_failure
+            log_failure(getattr(rt, 'home', None), dict(goal=parent, who='delegate', place='SIM observation',
+                                                        error_type=type(e).__name__, error=str(e)[:300]))
     rt.delegate_models.pop(child, None)
     rt.delegate_caps.pop(child, None)
     return report

@@ -260,3 +260,23 @@ func (g residentGoal) shownState() string {
 	}
 	return g.State
 }
+
+// goalRunning is a state the agent is on right now: working, or waiting on something. A queued or paused goal
+// waits its turn and a finished one runs nothing, whatever the transcript still shows.
+func goalRunning(state string) bool {
+	switch state {
+	case "working", "waiting_model", "waiting_user", "waiting_root", "waiting_plan", "waiting_children":
+		return true
+	}
+	return false
+}
+
+// activeGoal is the goal the agent is on now (working or waiting on something), nil between goals.
+func (m emberModel) activeGoal() *residentGoal {
+	for i := range m.resident.Goals {
+		if goalRunning(m.resident.Goals[i].State) {
+			return &m.resident.Goals[i]
+		}
+	}
+	return nil
+}

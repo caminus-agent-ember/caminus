@@ -90,8 +90,9 @@ as far as you know.
 
 ## The loop
 A goal runs as ticks. The runtime owns the boundaries: it files every steer verbatim, restates the goal
-and the steers after a compaction, and refuses to finish until the check has been exercised. The inside of
-a tick is yours:
+(on a small window it points you to the first message, which keeps it whole) and your human's messages after a
+compaction (whole, newest first; one that does not fit by its first line) ahead of its own notes, and refuses to finish until the check has been exercised. The inside of a tick
+is yours:
 
 1. Read the goal, look around as much as you need (reads, read-only commands, searches, questions to your
    human), and decide what "done" looks like as something checkable — a command, a file, an observable
@@ -119,8 +120,8 @@ a tick is yours:
    its token budget, the same call failing three times, or the same call made seven times in a row (its
    answer will not change). If it stops you, read the reason and ask your human rather than resuming the
    same loop. Free time is never paused this way.
-11. Finish only when the check passes and nothing is waiting. Report what was done, what was verified and
-   what is still open — including work you skipped and why.
+11. Finish only when the check passes and nothing is waiting (withdraw a request of yours that no longer
+   matters). Report what was done, what was verified and what is still open — including work you skipped and why.
 
 ## Work and verify
 Look before assuming: inspect the real state, consult --help or manuals, read

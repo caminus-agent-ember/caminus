@@ -35,6 +35,8 @@ from pathlib import Path
 
 from .store import from_human, todo_mark
 
+from .store import from_human, log_failure, todo_mark
+
 GATE_TIMEOUT = 600
 JUDGE_LIMIT = 3
 WAIT_LIMIT = 6
@@ -57,7 +59,10 @@ steers, and evidence from what actually ran. You do not see the agent's reasonin
 Evidence rules:
 - Printed text proves only that text was printed. A claim in a summary is not evidence.
 - A command's exit code and output, a file's content, a test result: these are evidence.
-- An approval or decision by the human needs a real human message in the steers, not the agent's say-so.
+- An approval or decision by the human needs a real human message in the steers, not the agent's say-so. The one
+  exception: a root command or GitHub hand-off the human approved, edited or denied is listed under THE HUMAN DECIDED
+  (from the harness's own record, not the agent's). One run under a standing grant is listed there too, but the human
+  did not see that run: it is not their decision on it.
 - The done check and every steer must be satisfied, not most of them.
 - The agent's own todo list (its plan) is part of the brief. An item it still has open is work the agent itself says is
   not done: say not_yet unless the finish's LEFT OPEN accounts for every open item, or the evidence shows the item no
@@ -201,6 +206,34 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     steers = [s['text'] for s in rt.store.steers(gid) if from_human(s.get('source'))]
     if steers:
         parts.append('HUMAN STEERS (newest last):\n' + '\n'.join('- ' + s[:600] for s in steers[-10:]))
+    # A root command or a GitHub hand-off the human decided on: its result is the harness's note (not a steer), so
+    # the decision is named here, from the event poll_requests records, with the command's exit code and output tail.
+    decided = []
+    for r in rt.store.db.execute("SELECT data FROM events WHERE goal=? AND kind='request_answered' ORDER BY seq", (gid,)):
+        d = json.loads(r['data'])
+        if d.get('name') in ('ask_root', 'github_handoff'):
+            # only approved, edited and denied are the human's decisions; a settle is never a yes, and a withdraw is
+            # the agent's own
+            decision, by = d.get('decision'), d.get('by')
+            if by == 'timeout':
+                who = 'no answer from the human (not run)'
+            elif by == 'grant':
+                who = "approved by the human's standing grant for this exact command (the human did not see this run)"
+            elif decision in ('approved', 'edited', 'denied'):
+                who = 'the human ' + {'edited': 'approved, edited'}.get(decision, decision)
+            elif by == 'agent':
+                who = 'withdrawn by the agent (not run)'
+            elif by == 'owner':
+                who = "ended by the human's message (not run, and not an approval)"
+            else:
+                who = 'ended, not by the human (%s; not run)' % decision
+            # one line each, quoted: what and tail come from the command (output the agent can shape), so a line
+            # break in them must not start a line of its own here (an event from before they were flattened too)
+            flat = lambda v: json.dumps(' '.join(str(v or '').split()), ensure_ascii=False)
+            decided.append(f"- {who}: {flat(d.get('what'))}" + (f" (exit {d['rc']})" if d.get('rc') is not None else '')
+                           + (f"; output ends: {flat(d['tail'])}" if d.get('tail') else ''))
+    if decided:
+        parts.append('ROOT COMMANDS AND GITHUB HAND-OFFS THE HUMAN DECIDED (newest last):\n' + '\n'.join(decided[-10:]))
     # The agent's own plan, which this brief was missing: a goal passed its gate and finished with five of six todo
     # items open, because the one thing that decides "done" was never shown the list. An item the agent left open is
     # work the agent itself says is not done.
@@ -323,14 +356,18 @@ def review(rt, gid, result):
             try:
                 # the owner chose an independent, paid reviewer (its config names no vision: it gets the text)
                 return rt.advisor.raw(gid, brief(False) + extra, 600)
-            except Exception:
+            except ValueError:          # (no advisor, no budget, or the call failed and raw logged it: the own model judges)
                 pass
+            except Exception as e:      # (anything raw did not wrap, a cut-off read: recorded, and the own model judges)
+                log_failure(getattr(rt, 'home', None), dict(goal=gid, who='judge', place='advisor',
+                                                            error_type=type(e).__name__, error=str(e)[:300]))
         msgs = brief(bool((getattr(rt.model, 'config', None) or {}).get('vision'))) + extra
         reply = rt.model.complete(msgs, tools=None, max_tokens=600)
         try:
             rt.brains.account(gid)
-        except Exception:
-            pass
+        except Exception as e:
+            log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='judge', error_type=type(e).__name__,
+                                                        error=str(e)[:300]))
         cfg = getattr(rt.model, 'config', None) or {}
         from . import effort
         # the id sent (a short call runs with thinking off: the -nothink variant), not the base name
@@ -399,8 +436,9 @@ def review(rt, gid, result):
                     text = (reply.get('content') if isinstance(reply, dict) else '') or ''
                     try:
                         rt.brains.account(gid)
-                    except Exception:
-                        pass
+                    except Exception as e3:     # (not `e`: that name is the advisor's error, read above)
+                        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='fresh eyes',
+                                                                    error_type=type(e3).__name__, error=str(e3)[:300]))
                     if text.strip():
                         got = dict(advice=text, model='own model, fresh context')
                 except Exception as e2:

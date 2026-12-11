@@ -9,6 +9,8 @@ failure); nothing touches a GPU (HIP_VISIBLE_DEVICES is emptied for every child)
   vocab   $CODER names a GGUF with the Coder's metadata: the tokenizer and the chat template (tests/serve). The weights are not
           needed: CI writes a vocab-only GGUF from the first 11 MiB of shard 1 (tools/release/gguf_vocab_only.py)
   coder   $CODER names the Coder's real shard 1 (its tensors; shard 2 beside it): the prefill launchers' CPU refusals
+The suite `entropy` also needs `go` on PATH (tools/entropy.py's `fields` check; CI installs the panel's) and fails
+without it, never skips: a ratchet that is skipped gates nothing.
 DIR (required, never under /tmp; it must not exist or be empty) gets one subdirectory and one log per suite. Exit 1 when any
 suite that ran failed; for each failure its failure reports (FAIL / ERROR lines, tracebacks) and its log's tail are printed.
 Suites run with PYTHONUNBUFFERED=1, so a report sits in the log where it happened.
@@ -65,6 +67,7 @@ SUITES = [
     ('coder_kv_formats', ['tests/prefill/test_coder_kv_formats_cpu.py'], {'torch'}),
     ('own_kv_codec', ['tests/io/test_own_kv_codec.py', '--scratch', '{scratch}'], {'cxx'}),
     ('ref_q35', ['tests/test_ref_q35.py', '--scratch', '{scratch}'], set()),
+    ('ref_coder', ['tests/test_ref_coder.py', '--scratch', '{scratch}'], {'torch'}),
     ('q35_tape', ['tests/engine/test_q35_tape_cpu.py', '--scratch', '{scratch}'], {'torch'}),
     ('numerical_state', ['tests/cache/test_numerical_state.py'], {'torch'}),
     ('dense_q8_tape', ['tests/engine/test_dense_q8_tape.py'], {'torch'}),
@@ -86,6 +89,7 @@ SUITES = [
     ('bench_runner', ['tests/tools/test_bench_runner.py', '--scratch', '{scratch}'], set()),
     ('pr_ready', ['tests/tools/test_pr_ready.py', '--scratch', '{scratch}'], set()),
     ('entropy', ['tests/tools/test_entropy.py', '--scratch', '{scratch}'], set()),
+    ('catches', ['tests/test_catches.py', '--scratch', '{scratch}'], set()),
     ('served_cards_ab', ['tests/benchmarks/test_served_cards_ab.py', '--scratch', '{scratch}'], set()),
     ('bounds_host', ['tests/engine/test_bounds_host.py'], {'torch'}),
     ('kv_host', ['tests/device/test_kv_host_cpu.py'], {'torch'}),
